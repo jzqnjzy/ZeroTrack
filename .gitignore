@@ -1,0 +1,51 @@
+# Rust build outputs
+/target/
+Cargo.lock
+**/*.rs.bk
+
+# Soak test reports, logs, and raw telemetry dumps
+/soak_reports/
+*.log
+*.logcat
+*.syslog
+*.jsonl
+
+# Compiled native libraries & mobile/desktop binaries
+*.so
+*.a
+*.dylib
+*.dll
+*.exe
+*.o
+*.apk
+*.aab
+*.ipa
+*.xcframework/
+sdks/android/src/main/jniLibs/
+sdks/macos-soak-cli/zt_macos_soak
+
+# Android / Gradle / Kotlin
+**/.gradle/
+**/.kotlin/
+**/build/
+**/local.properties
+*.hprof
+
+# Apple / Xcode / Swift
+**/.build/
+**/.swiftpm/
+**/DerivedData/
+**/xcuserdata/
+*.xcuserstate
+
+# Python
+**/__pycache__/
+*.py[cod]
+.venv/
+
+# OS & editors
+.DS_Store
+*.swp
+*.tmp
+.idea/
+.vscode/

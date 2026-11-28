@@ -1,0 +1,34 @@
+name: ZeroTrackSoak
+options:
+  bundleIdPrefix: com.zerotrack
+  deploymentTarget:
+    iOS: "15.0"
+settings:
+  base:
+    DEVELOPMENT_TEAM: YOUR_TEAM_ID
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.9"
+targets:
+  ZeroTrackSoak:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Sources
+      - path: ../apple/Sources/ZeroTrack/ZeroTrack.swift
+      - path: ../apple/Sources/ZeroTrack/Generated/zerotrack_uniffi.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.zerotrack.soak.ios
+        PRODUCT_NAME: ZeroTrackSoak
+        INFOPLIST_FILE: Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: ZeroTrackSoak-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/../apple/Sources/ZeroTrack/Generated"
+        LIBRARY_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/../../target/aarch64-apple-ios/release"
+        OTHER_LDFLAGS:
+          - "$(PROJECT_DIR)/../../target/aarch64-apple-ios/release/libzerotrack_uniffi.a"
+          - "-lresolv"
+        ENABLE_BITCODE: NO
+        TARGETED_DEVICE_FAMILY: "1,2"

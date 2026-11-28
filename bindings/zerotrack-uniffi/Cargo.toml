@@ -1,0 +1,22 @@
+[package]
+name = "zerotrack-uniffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "ZeroTrack UniFFI binding (Kotlin / Swift) — synchronous Pull-only API with catch_unwind protection"
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+
+[dependencies]
+zerotrack-proto.workspace = true
+zerotrack-store-mmap.workspace = true
+zerotrack-core.workspace = true
+parking_lot.workspace = true
+uniffi.workspace = true
+thiserror.workspace = true

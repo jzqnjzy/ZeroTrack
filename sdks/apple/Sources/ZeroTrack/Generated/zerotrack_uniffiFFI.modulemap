@@ -1,0 +1,4 @@
+module zerotrack_uniffiFFI {
+    header "zerotrack_uniffiFFI.h"
+    export *
+}

@@ -1,0 +1,346 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		5C6F0215E92564B221BBBDE5 /* ZeroTrack.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E2CB3F8FA196193A386F679 /* ZeroTrack.swift */; };
+		8100EB05C6BCE6D539F10B02 /* SoakEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52837CC34F48A4F6A7081419 /* SoakEngine.swift */; };
+		9F747BFB84EF1BF028ABED08 /* ZeroTrackSoakApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA67A52E0C11C183941BFDF8 /* ZeroTrackSoakApp.swift */; };
+		B9CA99524D77AADF22FBA16D /* zerotrack_uniffi.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3634E4961C32C091F201A9C /* zerotrack_uniffi.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		3F062FCB2F8BD787556E0567 /* ZeroTrackSoak.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = ZeroTrackSoak.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		4E2CB3F8FA196193A386F679 /* ZeroTrack.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZeroTrack.swift; sourceTree = "<group>"; };
+		52837CC34F48A4F6A7081419 /* SoakEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SoakEngine.swift; sourceTree = "<group>"; };
+		F3634E4961C32C091F201A9C /* zerotrack_uniffi.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = zerotrack_uniffi.swift; sourceTree = "<group>"; };
+		FA67A52E0C11C183941BFDF8 /* ZeroTrackSoakApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZeroTrackSoakApp.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		1510449BD8511F2B9064390A /* Generated */ = {
+			isa = PBXGroup;
+			children = (
+				F3634E4961C32C091F201A9C /* zerotrack_uniffi.swift */,
+			);
+			name = Generated;
+			path = ../apple/Sources/ZeroTrack/Generated;
+			sourceTree = "<group>";
+		};
+		7FBC194E486ED471C3DEE659 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				3F062FCB2F8BD787556E0567 /* ZeroTrackSoak.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		CB79B3AB3343DF1209CE45D5 /* ZeroTrack */ = {
+			isa = PBXGroup;
+			children = (
+				4E2CB3F8FA196193A386F679 /* ZeroTrack.swift */,
+			);
+			name = ZeroTrack;
+			path = ../apple/Sources/ZeroTrack;
+			sourceTree = "<group>";
+		};
+		E728844D9031903E97FAE17C = {
+			isa = PBXGroup;
+			children = (
+				1510449BD8511F2B9064390A /* Generated */,
+				E728DDEDAA2F7E67A6A87D64 /* Sources */,
+				CB79B3AB3343DF1209CE45D5 /* ZeroTrack */,
+				7FBC194E486ED471C3DEE659 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		E728DDEDAA2F7E67A6A87D64 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				52837CC34F48A4F6A7081419 /* SoakEngine.swift */,
+				FA67A52E0C11C183941BFDF8 /* ZeroTrackSoakApp.swift */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		23415F683B60FD41C0F197A2 /* ZeroTrackSoak */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1BDFFAF86B036725FC37F73D /* Build configuration list for PBXNativeTarget "ZeroTrackSoak" */;
+			buildPhases = (
+				39C94872F17C4B46AC643B1D /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ZeroTrackSoak;
+			packageProductDependencies = (
+			);
+			productName = ZeroTrackSoak;
+			productReference = 3F062FCB2F8BD787556E0567 /* ZeroTrackSoak.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		B822E268AAB520ECC7A7E897 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					23415F683B60FD41C0F197A2 = {
+						DevelopmentTeam = YOUR_TEAM_ID;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = B40A3E1E77475008CD2CA29E /* Build configuration list for PBXProject "ZeroTrackSoak" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = E728844D9031903E97FAE17C;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 7FBC194E486ED471C3DEE659 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				23415F683B60FD41C0F197A2 /* ZeroTrackSoak */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		39C94872F17C4B46AC643B1D /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				8100EB05C6BCE6D539F10B02 /* SoakEngine.swift in Sources */,
+				5C6F0215E92564B221BBBDE5 /* ZeroTrack.swift in Sources */,
+				9F747BFB84EF1BF028ABED08 /* ZeroTrackSoakApp.swift in Sources */,
+				B9CA99524D77AADF22FBA16D /* zerotrack_uniffi.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		5AD2EF8E8C930091629B240E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = YOUR_TEAM_ID;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.9;
+			};
+			name = Release;
+		};
+		5B53FB1F44E771A8A1BABB85 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = YOUR_TEAM_ID;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.9;
+			};
+			name = Debug;
+		};
+		86E0B666558E94F66B524F16 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				ENABLE_BITCODE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(PROJECT_DIR)/../apple/Sources/ZeroTrack/Generated",
+				);
+				INFOPLIST_FILE = Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(PROJECT_DIR)/../../target/aarch64-apple-ios/release",
+				);
+				OTHER_LDFLAGS = (
+					"$(PROJECT_DIR)/../../target/aarch64-apple-ios/release/libzerotrack_uniffi.a",
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.zerotrack.soak.ios;
+				PRODUCT_NAME = ZeroTrackSoak;
+				SDKROOT = iphoneos;
+				SWIFT_OBJC_BRIDGING_HEADER = "ZeroTrackSoak-Bridging-Header.h";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		EEB3635296AFCB6D3D53DA38 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				ENABLE_BITCODE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(PROJECT_DIR)/../apple/Sources/ZeroTrack/Generated",
+				);
+				INFOPLIST_FILE = Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(PROJECT_DIR)/../../target/aarch64-apple-ios/release",
+				);
+				OTHER_LDFLAGS = (
+					"$(PROJECT_DIR)/../../target/aarch64-apple-ios/release/libzerotrack_uniffi.a",
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.zerotrack.soak.ios;
+				PRODUCT_NAME = ZeroTrackSoak;
+				SDKROOT = iphoneos;
+				SWIFT_OBJC_BRIDGING_HEADER = "ZeroTrackSoak-Bridging-Header.h";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		1BDFFAF86B036725FC37F73D /* Build configuration list for PBXNativeTarget "ZeroTrackSoak" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				EEB3635296AFCB6D3D53DA38 /* Debug */,
+				86E0B666558E94F66B524F16 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		B40A3E1E77475008CD2CA29E /* Build configuration list for PBXProject "ZeroTrackSoak" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				5B53FB1F44E771A8A1BABB85 /* Debug */,
+				5AD2EF8E8C930091629B240E /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = B822E268AAB520ECC7A7E897 /* Project object */;
+}

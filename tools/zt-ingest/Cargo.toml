@@ -1,0 +1,24 @@
+[package]
+name = "zt-ingest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "ZeroTrack minimal high-performance Rust axum ingest gateway with ClickHouse/Memory sinks and user health tracking"
+
+[dependencies]
+zerotrack-proto.workspace = true
+zerotrack-core.workspace = true
+zerotrack-store-mmap.workspace = true
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+tower.workspace = true
+http-body-util.workspace = true
+tempfile.workspace = true

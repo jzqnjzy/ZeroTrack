@@ -1,0 +1,18 @@
+[package]
+name = "zerotrack-c"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "ZeroTrack C ABI FFI binding (catch_unwind protected) for Android/iOS/Flutter dart:ffi/Desktop/Embedded"
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+zerotrack-proto.workspace = true
+zerotrack-store-mmap.workspace = true
+zerotrack-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
