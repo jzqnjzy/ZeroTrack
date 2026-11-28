@@ -28,6 +28,7 @@ ZeroTrack 是一个基于 **Rust** 构建的跨终端高可靠埋点记录与自
 | [SERVER_INGEST_ARCHITECTURE.md](./docs/SERVER_INGEST_ARCHITECTURE.md) | v0.3 | **服务端极简部署、自动去重与用户上传监控架构**：单二进制微批 + Singleflight、ClickHouse 单一提交事实源与 PostgreSQL 可直接执行 DDL、基于 `snapshot_rev` 的 `zt_user_upload_status` 与双库 `v_user_upload_health` |
 | [ARCHITECTURE_REVIEW_V0.1.md](./docs/ARCHITECTURE_REVIEW_V0.1.md) | archive | 第一轮深度评审归档（`claude-glm-p`） |
 | [ARCHITECTURE_REVIEW_V0.2_CODEX.md](./docs/ARCHITECTURE_REVIEW_V0.2_CODEX.md) | archive | 第二轮形式化反例评审归档（`codex-p`），v0.3 已逐项验证并修复全部 P0/P1/P2 |
+| [ZeroTrack Usage SKILL](./.agents/skills/zerotrack/SKILL.md) | skill | **AI Agent / 开发者快速上手技能**：Android / iOS / C / Rust 接入示例、原生库编译、`zt-ingest` 服务端部署与端云对账排障 |
 
 ---
 
