@@ -27,7 +27,8 @@ ZeroTrack 是一个基于 **Rust** 构建的跨终端高可靠埋点记录与自
 | [SMART_UPLOAD_PROTOCOL.md](./docs/SMART_UPLOAD_PROTOCOL.md) | v0.3 | **自动智能上报与传输协议规范**：完备状态机、到期 `seal→lease`、`lease_generation` 租约所有权、413/400/429 精细策略、严格 `200` 批摘要回显 ACK、RFC 8785 Ed25519 配置、Web `sendBeacon` 契约 |
 | [SERVER_INGEST_ARCHITECTURE.md](./docs/SERVER_INGEST_ARCHITECTURE.md) | v0.3 | **服务端极简部署、自动去重与用户上传监控架构**：单二进制微批 + Singleflight、ClickHouse 单一提交事实源与 PostgreSQL 可直接执行 DDL、基于 `snapshot_rev` 的 `zt_user_upload_status` 与双库 `v_user_upload_health` |
 | [BACKEND_TELEMETRY_ARCHITECTURE.md](./docs/BACKEND_TELEMETRY_ARCHITECTURE.md) | v1.1 | **多节点 Rust / RTC 后端埋点与服务质量监控架构**：面向「发现问题 → 定界定位 → SLI 质量度量」的三流分治设计（QoS 宽表 + 分钟级聚合 `rtc_qos_1m` + 自适应黑匣子 + 端云联合视图 `v_unified_events`），直写现有 ClickHouse 集群 |
-| [ZT_DAEMON_ARCHITECTURE.md](./docs/ZT_DAEMON_ARCHITECTURE.md) | v1.0 | **服务端终极工业架构（`zt-spool-sdk` + `zt-daemon`）**：极薄零重依赖写盘 SDK（`ZTSP` v1 帧 + `flock` 孤儿回收 + Wait-Free Ring + `TracingLayer` + `PanicHook`）与每机 cgroup 隔离守护进程物理分离，兼得免管文件、热升级免发版与端云 `v_user_upload_health` 精确对账 |
+| [ZEROTRACK_DAEMON_ARCHITECTURE.md](./docs/ZEROTRACK_DAEMON_ARCHITECTURE.md) | v1.2 | **服务端终极工业架构（`zerotrack-spool` + `zerotrack-daemon`）**：已逐项关闭 Codex 评审全部 10 项 P0 / 6 项 P1 / 3 项 P2（Staging 原子发布、nonce 上界预留防重用、不可变密文清单、连续前缀 ACK、`posix_spawn` 安全自拉起、无锁 PanicHook 与集合对账不变量） |
+| [ZEROTRACK_DAEMON_ARCHITECTURE_CODEX_REVIEW.md](./docs/ZEROTRACK_DAEMON_ARCHITECTURE_CODEX_REVIEW.md) | archive | `zerotrack-daemon` v1.1 形式化反例评审归档（`codex-p`），v1.2 已逐项闭环修订 |
 | [ARCHITECTURE_REVIEW_V0.1.md](./docs/ARCHITECTURE_REVIEW_V0.1.md) | archive | 第一轮深度评审归档（`claude-glm-p`） |
 | [ARCHITECTURE_REVIEW_V0.2_CODEX.md](./docs/ARCHITECTURE_REVIEW_V0.2_CODEX.md) | archive | 第二轮形式化反例评审归档（`codex-p`），v0.3 已逐项验证并修复全部 P0/P1/P2 |
 | [ZeroTrack Usage SKILL](./.agents/skills/zerotrack/SKILL.md) | skill | **AI Agent / 开发者快速上手技能**：Android / iOS / C / Rust 接入示例、原生库编译、`zt-ingest` 服务端部署与端云对账排障 |
