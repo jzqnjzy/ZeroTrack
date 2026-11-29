@@ -14,11 +14,11 @@ pub mod spool;
 use std::cell::RefCell;
 
 pub use frame::{
-    align4, canonical_frame_len, decode_frame, encode_frame_into, parse_segment_frames,
-    DecodedFrame, FrameError, FrameInput, Priority, SegmentParseResult, FLAG_PANIC_FRAME,
-    FLAG_PAYLOAD_TRUNCATED, FLAG_REALTIME_ORIGIN, MAX_PAYLOAD_LEN, MAX_TABLE_NAME_LEN,
-    MAX_USER_ID_LEN, ZSP1_HEADER_LEN, ZSP1_MAGIC, ZSP1_MAX_FRAME_LEN, ZSP1_MIN_FRAME_LEN,
-    ZSP1_TRAILER_LEN,
+    align4, canonical_frame_len, decode_frame, encode_frame_into, encode_frame_into_slice,
+    parse_segment_frames, DecodedFrame, FrameError, FrameInput, Priority, SegmentParseResult,
+    FLAG_PANIC_FRAME, FLAG_PAYLOAD_TRUNCATED, FLAG_REALTIME_ORIGIN, MAX_PAYLOAD_LEN,
+    MAX_TABLE_NAME_LEN, MAX_USER_ID_LEN, ZSP1_HEADER_LEN, ZSP1_MAGIC, ZSP1_MAX_FRAME_LEN,
+    ZSP1_MIN_FRAME_LEN, ZSP1_TRAILER_LEN,
 };
 pub use meta::{
     atomic_write_file, current_hostname, hex_decode_16, hex_encode_16,

@@ -131,9 +131,13 @@ pub fn canonical_frame_len(
     Ok(total)
 }
 
-/// Encode a canonical ZSP1 frame into `out`, returning exact byte length written.
-/// Enforces the UTF-8 payload contract (P2-2): non-UTF-8 bytes are explicitly rejected.
-pub fn encode_frame_into(out: &mut Vec<u8>, input: &FrameInput<'_>) -> Result<usize, FrameError> {
+/// Encode a canonical ZSP1 frame directly into a pre-sized destination slice (zero heap allocation,
+/// zero extra copy — ideal for writing straight into an active `mmap` region!).
+///
+/// Writes bytes `[4..total_len]` (magic, header, body, zero padding, CRC32) FIRST, emits a
+/// `Release` memory fence, and commits `total_len` at `[0..4]` LAST so an abrupt `SIGKILL`
+/// mid-write leaves `total_len == 0` (clean sentinel EOF) rather than a torn partial frame.
+pub fn encode_frame_into_slice(dst: &mut [u8], input: &FrameInput<'_>) -> Result<usize, FrameError> {
     if input.event_seq == 0 {
         return Err(FrameError::InvalidEventSeq);
     }
@@ -147,40 +151,101 @@ pub fn encode_frame_into(out: &mut Vec<u8>, input: &FrameInput<'_>) -> Result<us
     let u_bytes = input.user_id.as_bytes();
     let p_bytes = input.payload;
     let total_len = canonical_frame_len(t_bytes.len(), u_bytes.len(), p_bytes.len())?;
+    if dst.len() < total_len {
+        return Err(FrameError::Corrupted(format!(
+            "destination slice {} < frame len {total_len}",
+            dst.len()
+        )));
+    }
+    let frame = dst
+        .get_mut(0..total_len)
+        .ok_or_else(|| FrameError::Corrupted("dst slice bounds".into()))?;
 
-    let start = out.len();
-    out.reserve(total_len);
-    out.extend_from_slice(&(total_len as u32).to_le_bytes());
-    out.extend_from_slice(&ZSP1_MAGIC);
-    out.push(input.priority.as_u8());
-    out.push(input.flags);
-    out.extend_from_slice(&(t_bytes.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(u_bytes.len() as u16).to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
-    out.extend_from_slice(&(p_bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&input.event_seq.to_le_bytes());
-    out.extend_from_slice(&input.event_time_ms.to_le_bytes());
-    out.extend_from_slice(t_bytes);
-    out.extend_from_slice(u_bytes);
-    out.extend_from_slice(p_bytes);
-
-    let unpadded_end = out.len() - start;
     let target_before_crc = total_len - ZSP1_TRAILER_LEN;
-    let pad = target_before_crc.saturating_sub(unpadded_end);
-    for _ in 0..pad {
-        out.push(0);
+    if let Some(s) = frame.get_mut(4..8) {
+        s.copy_from_slice(&ZSP1_MAGIC);
+    }
+    if let Some(slot) = frame.get_mut(8) {
+        *slot = input.priority.as_u8();
+    }
+    if let Some(slot) = frame.get_mut(9) {
+        *slot = input.flags;
+    }
+    if let Some(s) = frame.get_mut(10..12) {
+        s.copy_from_slice(&(t_bytes.len() as u16).to_le_bytes());
+    }
+    if let Some(s) = frame.get_mut(12..14) {
+        s.copy_from_slice(&(u_bytes.len() as u16).to_le_bytes());
+    }
+    if let Some(s) = frame.get_mut(14..16) {
+        s.copy_from_slice(&0u16.to_le_bytes());
+    }
+    if let Some(s) = frame.get_mut(16..20) {
+        s.copy_from_slice(&(p_bytes.len() as u32).to_le_bytes());
+    }
+    if let Some(s) = frame.get_mut(20..28) {
+        s.copy_from_slice(&input.event_seq.to_le_bytes());
+    }
+    if let Some(s) = frame.get_mut(28..36) {
+        s.copy_from_slice(&input.event_time_ms.to_le_bytes());
     }
 
-    let crc_slice = out
-        .get(start + 4..start + target_before_crc)
-        .ok_or_else(|| FrameError::Corrupted("encode slice bounds".into()))?;
-    let mut hasher = Crc32::new();
-    hasher.update(crc_slice);
-    let crc = hasher.finalize();
-    out.extend_from_slice(&crc.to_le_bytes());
+    let t_end = ZSP1_HEADER_LEN + t_bytes.len();
+    let u_end = t_end + u_bytes.len();
+    let p_end = u_end + p_bytes.len();
+    if let Some(s) = frame.get_mut(ZSP1_HEADER_LEN..t_end) {
+        s.copy_from_slice(t_bytes);
+    }
+    if let Some(s) = frame.get_mut(t_end..u_end) {
+        s.copy_from_slice(u_bytes);
+    }
+    if let Some(s) = frame.get_mut(u_end..p_end) {
+        s.copy_from_slice(p_bytes);
+    }
+    if let Some(pad) = frame.get_mut(p_end..target_before_crc) {
+        pad.fill(0);
+    }
 
-    debug_assert_eq!(out.len() - start, total_len);
+    let crc = {
+        let crc_slice = frame
+            .get(4..target_before_crc)
+            .ok_or_else(|| FrameError::Corrupted("crc slice bounds".into()))?;
+        let mut hasher = Crc32::new();
+        hasher.update(crc_slice);
+        hasher.finalize()
+    };
+    if let Some(s) = frame.get_mut(target_before_crc..total_len) {
+        s.copy_from_slice(&crc.to_le_bytes());
+    }
+
+    // Publish `total_len` LAST with Release barrier so SIGKILL before this point leaves sentinel 0.
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+    if let Some(s) = frame.get_mut(0..4) {
+        s.copy_from_slice(&(total_len as u32).to_le_bytes());
+    }
     Ok(total_len)
+}
+
+/// Encode a canonical ZSP1 frame into `out`, returning exact byte length written.
+/// Enforces the UTF-8 payload contract (P2-2): non-UTF-8 bytes are explicitly rejected.
+pub fn encode_frame_into(out: &mut Vec<u8>, input: &FrameInput<'_>) -> Result<usize, FrameError> {
+    let total_len = canonical_frame_len(
+        input.table.len(),
+        input.user_id.len(),
+        input.payload.len(),
+    )?;
+    let start = out.len();
+    out.resize(start + total_len, 0);
+    let dst = out
+        .get_mut(start..start + total_len)
+        .ok_or_else(|| FrameError::Corrupted("vec resize bounds".into()))?;
+    match encode_frame_into_slice(dst, input) {
+        Ok(n) => Ok(n),
+        Err(e) => {
+            out.truncate(start);
+            Err(e)
+        }
+    }
 }
 
 /// Strictly decode one canonical ZSP1 frame from the start of `buf`.
@@ -356,10 +421,12 @@ pub fn decode_frame(buf: &[u8]) -> Result<(DecodedFrame, usize), FrameError> {
 }
 
 /// Parse all frames in a `.zsp` segment buffer according to explicit sealed vs orphan rules (P1-1):
-/// - `allow_truncated_tail = false` (sealed immutable segment): ANY short tail or corruption is an Err
-///   so the caller quarantines the segment rather than silently skipping events.
-/// - `allow_truncated_tail = true` (orphan crashed active segment): valid prefix frames are returned
-///   and any trailing partial/corrupt bytes are reported in `truncated_tail_bytes`.
+/// - `allow_truncated_tail = false` (sealed immutable segment): ANY zero sentinel, short tail, or
+///   corruption is an Err so the caller quarantines the segment rather than silently skipping events.
+/// - `allow_truncated_tail = true` (orphan crashed active mmap segment):
+///   - A `total_len == 0` sentinel followed by all-zero pre-allocated mmap tail is a CLEAN EOF
+///     (`truncated_tail_bytes = 0`).
+///   - Any non-zero partial or corrupt trailing bytes stop parsing and report `truncated_tail_bytes > 0`.
 pub fn parse_segment_frames(
     bytes: &[u8],
     allow_truncated_tail: bool,
@@ -370,6 +437,21 @@ pub fn parse_segment_frames(
         let rem = bytes
             .get(offset..)
             .ok_or_else(|| FrameError::Corrupted("offset out of range".into()))?;
+
+        // Clean zero-sentinel EOF detection for pre-allocated active mmap `.zsp` segments.
+        if allow_truncated_tail && rem.len() >= 4 && rem.get(0..4) == Some(&[0, 0, 0, 0]) {
+            let all_zero = rem.iter().all(|&b| b == 0);
+            return Ok(SegmentParseResult {
+                frames,
+                valid_bytes: offset,
+                truncated_tail_bytes: if all_zero {
+                    0
+                } else {
+                    bytes.len().saturating_sub(offset)
+                },
+            });
+        }
+
         match decode_frame(rem) {
             Ok((frame, consumed)) => {
                 frames.push(frame);

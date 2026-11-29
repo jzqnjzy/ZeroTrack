@@ -1,21 +1,22 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use memmap2::MmapMut;
 use parking_lot::{Condvar, Mutex};
 use thiserror::Error;
 
 use crate::frame::{
-    encode_frame_into, FrameError, FrameInput, Priority, FLAG_REALTIME_ORIGIN,
-    MAX_TABLE_NAME_LEN,
+    canonical_frame_len, encode_frame_into_slice, FrameError, FrameInput, Priority,
+    FLAG_REALTIME_ORIGIN, MAX_TABLE_NAME_LEN,
 };
 use crate::meta::{
     atomic_write_file, current_hostname, hex_encode_16, load_or_create_host_install_id,
@@ -29,10 +30,11 @@ use crate::spawn::{ensure_daemon_spawned, poke_notify_socket};
 /// Active segment cap strictly below `zerotrack-proto` 1 MiB segment raw limit (P0-4).
 pub const DEFAULT_SEGMENT_MAX_BYTES: usize = 512 * 1024;
 pub const MAX_ALLOWED_SEGMENT_BYTES: usize = 900 * 1024;
+const CRITICAL_SEAL_DEBOUNCE_MS: u64 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DurabilityMode {
-    /// Process-crash / SIGKILL zero-loss within quota (OS Page Cache).
+    /// Process-crash / SIGKILL zero-loss within quota (OS Page Cache via mmap).
     Standard,
     /// Power-loss durable: calls `fdatasync(file)` & `fsync(dir)` before returning `Ok`.
     Durable,
@@ -110,10 +112,15 @@ pub struct CloseReport {
     pub elapsed_ms: u64,
 }
 
-struct ActiveSegment {
+/// Pre-allocated, zero-syscall `mmap` active segment.
+/// On Linux uses `posix_fallocate` to commit physical blocks upfront (prevents `SIGBUS` on ENOSPC).
+/// On seal, unmaps -> truncates to exact `bytes_written` -> atomically renames to `.zsp.sealed`.
+struct ActiveMmapSegment {
     seg_id: u64,
     path: PathBuf,
     file: File,
+    mmap: MmapMut,
+    capacity: usize,
     bytes_written: usize,
     frame_count: u32,
     opened_at: Instant,
@@ -123,10 +130,7 @@ struct WriterState {
     closed: bool,
     next_event_seq: u64,
     next_seg_id: u64,
-    active: [Option<ActiveSegment>; Priority::COUNT],
-    last_quota_check: Instant,
-    cached_service_bytes: u64,
-    scratch: Vec<u8>,
+    active: [Option<ActiveMmapSegment>; Priority::COUNT],
 }
 
 /// Global lock-free panic FD slot (P0-9: Panic Hook NEVER acquires Spool mutex or calls `tracing`).
@@ -141,7 +145,6 @@ pub struct ZeroTrackSpool {
     cfg: SpoolConfig,
     install_id: [u8; 16],
     boot_id: [u8; 16],
-    service_dir: PathBuf,
     boot_dir: PathBuf,
     control_dir: PathBuf,
     notify_sock: PathBuf,
@@ -149,6 +152,8 @@ pub struct ZeroTrackSpool {
     _writer_lock: File,
     panic_file: File,
     writer: Arc<Mutex<WriterState>>,
+    /// Lock-free cached service disk usage updated asynchronously by background flusher thread!
+    cached_service_bytes: Arc<AtomicU64>,
     table_registry: Arc<Mutex<HashMap<u32, String>>>,
     table_ids_by_name: Mutex<HashMap<String, u32>>,
     next_table_id: Mutex<u32>,
@@ -255,15 +260,15 @@ impl ZeroTrackSpool {
             );
         }
 
+        let initial_bytes = dir_size_bytes(&service_dir);
+        let cached_service_bytes = Arc::new(AtomicU64::new(initial_bytes));
+
         let notify_sock = control_dir.join(".notify.sock");
         let writer = Arc::new(Mutex::new(WriterState {
             closed: false,
             next_event_seq: 1,
             next_seg_id: 1,
             active: [None, None, None, None],
-            last_quota_check: Instant::now() - Duration::from_secs(10),
-            cached_service_bytes: 0,
-            scratch: Vec::with_capacity(8192),
         }));
 
         let rt_shared = if cfg.realtime.enabled {
@@ -278,10 +283,11 @@ impl ZeroTrackSpool {
         let join = Self::spawn_flusher_thread(
             &cfg,
             boot_dir.clone(),
-            service_dir.clone(),
+            service_dir,
             control_dir.clone(),
             notify_sock.clone(),
             Arc::clone(&writer),
+            Arc::clone(&cached_service_bytes),
             Arc::clone(&table_registry),
             rt_shared.clone(),
             Arc::clone(&stop_flag),
@@ -293,13 +299,13 @@ impl ZeroTrackSpool {
             cfg,
             install_id,
             boot_id,
-            service_dir,
             boot_dir,
             control_dir,
             notify_sock,
             _writer_lock: writer_lock,
             panic_file,
             writer,
+            cached_service_bytes,
             table_registry,
             table_ids_by_name: Mutex::new(HashMap::new()),
             next_table_id: Mutex::new(1),
@@ -371,8 +377,10 @@ impl ZeroTrackSpool {
             .unwrap_or_default()
     }
 
-    /// Core channel track (`Critical` / `Urgent` / `Normal`).
-    /// Rejects `BestEffort` (use `realtime_handle()`), non-UTF-8 payloads (P2-2), and forked child calls (P0-2).
+    /// Core channel track (`Critical` / `Urgent` / `Normal`):
+    /// - Zero heap allocation, zero `write(2)` syscall (direct user-space encode into active mmap).
+    /// - Lock-free pre-write quota check via `AtomicU64` (never runs `read_dir` under lock!).
+    /// - Process-crash / `SIGKILL` zero-loss (data written straight to OS Page Cache).
     pub fn track(
         &self,
         table: &str,
@@ -386,21 +394,29 @@ impl ZeroTrackSpool {
                 "BestEffort events must use realtime_handle()".into(),
             ));
         }
+
+        // Validate frame dimensions & UTF-8 BEFORE taking commit lock!
+        if std::str::from_utf8(payload).is_err() {
+            return Err(SpoolError::Frame(FrameError::InvalidUtf8));
+        }
+        let frame_len = canonical_frame_len(table.len(), user_id.len(), payload.len())?;
+
+        // Lock-free pre-write quota check (P0-8: SDK NEVER unlinks published segments)
+        if priority != Priority::Critical {
+            let used = self.cached_service_bytes.load(Ordering::Relaxed);
+            if used >= self.cfg.max_service_disk_bytes {
+                return Err(SpoolError::QuotaExceeded {
+                    used_bytes: used,
+                    limit_bytes: self.cfg.max_service_disk_bytes,
+                });
+            }
+        }
+
         let now = now_utc_ms();
-        let seq = {
+        let (seq, rotated) = {
             let mut st = self.writer.lock();
             if st.closed {
                 return Err(SpoolError::Closed);
-            }
-            // P0-8: Pre-write quota rejection (SDK NEVER unlinks published segments)
-            if priority != Priority::Critical {
-                let used = Self::refresh_service_bytes(&mut st, &self.service_dir);
-                if used >= self.cfg.max_service_disk_bytes {
-                    return Err(SpoolError::QuotaExceeded {
-                        used_bytes: used,
-                        limit_bytes: self.cfg.max_service_disk_bytes,
-                    });
-                }
             }
             let seq = st.next_event_seq;
             let input = FrameInput {
@@ -412,25 +428,28 @@ impl ZeroTrackSpool {
                 user_id,
                 payload,
             };
-            st.scratch.clear();
-            encode_frame_into(&mut st.scratch, &input)?;
-            let frame_bytes = st.scratch.clone();
-            Self::append_single_frame_locked(
+            let rotated = Self::append_frame_mmap_locked(
                 &mut st,
                 &self.boot_dir,
                 &self.cfg,
+                &self.cached_service_bytes,
                 priority,
-                &frame_bytes,
+                frame_len,
+                &input,
             )?;
             st.next_event_seq = seq.saturating_add(1);
-            if priority == Priority::Critical {
-                Self::seal_priority_locked(&mut st, &self.boot_dir, &self.cfg, priority)?;
-            }
-            seq
+            (seq, rotated)
         };
 
-        if priority == Priority::Critical {
+        if rotated {
             poke_notify_socket(&self.notify_sock);
+        } else if priority == Priority::Critical {
+            // Wake flusher immediately so Critical `p0` seals within <= 10ms without blocking caller
+            let (lock, cv) = &*self.flusher_wake;
+            if let Some(mut guard) = lock.try_lock() {
+                *guard = true;
+                cv.notify_one();
+            }
         }
         Ok(seq)
     }
@@ -449,8 +468,8 @@ impl ZeroTrackSpool {
         Ok(sealed)
     }
 
-    /// Install a lock-free, reentrancy-guarded panic hook writing best-effort to the pre-opened
-    /// `.panic.emergency` fd (P0-9: NEVER acquires Spool mutex, NEVER calls `track()` or `tracing`).
+    /// Install a lock-free, reentrancy-guarded, zero-heap-allocation panic hook writing best-effort
+    /// to the pre-opened `.panic.emergency` fd (P0-9).
     pub fn install_panic_hook(&self) {
         PANIC_EMERGENCY_FD.store(self.panic_file.as_raw_fd(), Ordering::Release);
         let prev = std::panic::take_hook();
@@ -483,7 +502,6 @@ impl ZeroTrackSpool {
             }
         }
 
-        // Wake flusher and request graceful stop
         self.stop_flag.store(true, Ordering::Release);
         {
             let (lock, cv) = &*self.flusher_wake;
@@ -495,7 +513,6 @@ impl ZeroTrackSpool {
             let _ = handle.join();
         }
 
-        // Final RT drain & seal under commit lock
         let mut rt_drained = 0u64;
         if let Some(ref rt) = self.rt_shared {
             let mut batch = Vec::new();
@@ -507,9 +524,9 @@ impl ZeroTrackSpool {
                 }
                 let committed = Self::commit_rt_batch(
                     &self.writer,
+                    &self.cached_service_bytes,
                     &self.table_registry,
                     &self.boot_dir,
-                    &self.service_dir,
                     &self.cfg,
                     &batch,
                 );
@@ -529,7 +546,6 @@ impl ZeroTrackSpool {
             (sealed, st.next_event_seq.saturating_sub(1))
         };
 
-        // Invalidate global panic fd if it pointed to us
         let my_fd = self.panic_file.as_raw_fd();
         let _ = PANIC_EMERGENCY_FD.compare_exchange(my_fd, -1, Ordering::AcqRel, Ordering::Relaxed);
         if sealed_segments > 0 {
@@ -547,96 +563,104 @@ impl ZeroTrackSpool {
         }
     }
 
-    fn refresh_service_bytes(st: &mut WriterState, service_dir: &Path) -> u64 {
-        if st.last_quota_check.elapsed() < Duration::from_millis(500) {
-            return st.cached_service_bytes;
-        }
-        let total = dir_size_bytes(service_dir);
-        st.cached_service_bytes = total;
-        st.last_quota_check = Instant::now();
-        total
-    }
-
-    fn ensure_active_segment<'a>(
-        st: &'a mut WriterState,
+    fn open_active_mmap_segment(
+        st: &mut WriterState,
         boot_dir: &Path,
         priority: Priority,
-    ) -> Result<&'a mut ActiveSegment, SpoolError> {
+        capacity: usize,
+    ) -> Result<(), SpoolError> {
+        let seg_id = st.next_seg_id;
+        st.next_seg_id = seg_id.saturating_add(1);
+        let path = boot_dir.join(format!("p{}_{seg_id:010}.zsp", priority.as_u8()));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(&path)?;
+
+        // Pre-allocate exact zeroed capacity so subsequent mmap stores NEVER SIGBUS on ENOSPC!
+        preallocate_zeroed_file(&file, capacity as u64)?;
+        // SAFETY: `file` is exclusively owned by this single writer, pre-allocated to `capacity`,
+        // and never truncated while `mmap` is alive.
+        let mmap = unsafe { MmapMut::map_mut(&file)? };
+
         let idx = priority.as_u8() as usize;
-        let need_open = st.active.get(idx).and_then(Option::as_ref).is_none();
-        if need_open {
-            let seg_id = st.next_seg_id;
-            st.next_seg_id = seg_id.saturating_add(1);
-            let path = boot_dir.join(format!("p{}_{seg_id:010}.zsp", priority.as_u8()));
-            let file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .custom_flags(libc::O_CLOEXEC)
-                .open(&path)?;
-            if let Some(slot) = st.active.get_mut(idx) {
-                *slot = Some(ActiveSegment {
-                    seg_id,
-                    path,
-                    file,
-                    bytes_written: 0,
-                    frame_count: 0,
-                    opened_at: Instant::now(),
-                });
-            }
+        if let Some(slot) = st.active.get_mut(idx) {
+            *slot = Some(ActiveMmapSegment {
+                seg_id,
+                path,
+                file,
+                mmap,
+                capacity,
+                bytes_written: 0,
+                frame_count: 0,
+                opened_at: Instant::now(),
+            });
         }
-        st.active
-            .get_mut(idx)
-            .and_then(Option::as_mut)
-            .ok_or_else(|| SpoolError::InvalidArg("invalid priority index".into()))
+        Ok(())
     }
 
-    fn append_single_frame_locked(
+    fn append_frame_mmap_locked(
         st: &mut WriterState,
         boot_dir: &Path,
         cfg: &SpoolConfig,
+        cached_service_bytes: &AtomicU64,
         priority: Priority,
-        frame_bytes: &[u8],
-    ) -> Result<(), SpoolError> {
+        frame_len: usize,
+        input: &FrameInput<'_>,
+    ) -> Result<bool, SpoolError> {
         let idx = priority.as_u8() as usize;
+        let mut rotated = false;
+
         let must_rotate = st
             .active
             .get(idx)
             .and_then(Option::as_ref)
-            .map(|s| s.bytes_written > 0 && s.bytes_written + frame_bytes.len() > cfg.segment_max_bytes)
+            .map(|s| s.bytes_written > 0 && s.bytes_written + frame_len > s.capacity)
             .unwrap_or(false);
         if must_rotate {
             Self::seal_priority_locked(st, boot_dir, cfg, priority)?;
+            rotated = true;
         }
 
-        let seg = Self::ensure_active_segment(st, boot_dir, priority)?;
-        let prev_len = seg.bytes_written as u64;
-        let write_res = write_exact_single(&mut seg.file, frame_bytes);
-        if let Err(e) = write_res {
-            // Rollback only our own uncommitted partial tail; if rollback fails, freeze/seal the segment (P0-2).
-            let rollback_ok = seg.file.set_len(prev_len).is_ok()
-                && seg.file.seek(SeekFrom::Start(prev_len)).is_ok();
-            if !rollback_ok {
-                let _ = Self::seal_priority_locked(st, boot_dir, cfg, priority);
-            }
-            return Err(SpoolError::Io(e));
+        let need_open = st.active.get(idx).and_then(Option::as_ref).is_none();
+        if need_open {
+            let cap = cfg.segment_max_bytes.max(frame_len);
+            Self::open_active_mmap_segment(st, boot_dir, priority, cap)?;
         }
+
+        let seg = st
+            .active
+            .get_mut(idx)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| SpoolError::InvalidArg("invalid priority index".into()))?;
+
+        let start = seg.bytes_written;
+        let end = start + frame_len;
+        let dst = seg
+            .mmap
+            .get_mut(start..end)
+            .ok_or_else(|| SpoolError::InvalidArg("mmap slice out of bounds".into()))?;
+        encode_frame_into_slice(dst, input)?;
 
         if cfg.durability == DurabilityMode::Durable {
-            if let Err(e) = seg.file.sync_data() {
+            if let Err(e) = seg.mmap.flush_range(start, frame_len) {
                 let _ = Self::seal_priority_locked(st, boot_dir, cfg, priority);
                 return Err(SpoolError::Io(e));
             }
         }
 
-        seg.bytes_written += frame_bytes.len();
+        seg.bytes_written = end;
         seg.frame_count = seg.frame_count.saturating_add(1);
-        let new_bytes_written = seg.bytes_written;
-        st.cached_service_bytes = st.cached_service_bytes.saturating_add(frame_bytes.len() as u64);
+        let full = seg.bytes_written + 44 > seg.capacity;
+        cached_service_bytes.fetch_add(frame_len as u64, Ordering::Relaxed);
 
-        if new_bytes_written >= cfg.segment_max_bytes {
+        if full {
             Self::seal_priority_locked(st, boot_dir, cfg, priority)?;
+            rotated = true;
         }
-        Ok(())
+        Ok(rotated)
     }
 
     fn seal_priority_locked(
@@ -649,21 +673,29 @@ impl ZeroTrackSpool {
         let Some(seg) = st.active.get_mut(idx).and_then(Option::take) else {
             return Ok(false);
         };
-        if seg.bytes_written == 0 {
-            drop(seg.file);
-            let _ = fs::remove_file(&seg.path);
+        let bytes_written = seg.bytes_written;
+        let path = seg.path;
+        let seg_id = seg.seg_id;
+        let file = seg.file;
+
+        // Drop mmap BEFORE truncating file to exact `bytes_written`!
+        drop(seg.mmap);
+
+        if bytes_written == 0 {
+            drop(file);
+            let _ = fs::remove_file(&path);
             return Ok(false);
         }
+
+        // Truncate trailing zeroed pre-allocated slack so `.zsp.sealed` has exact canonical length!
+        file.set_len(bytes_written as u64)?;
         if cfg.durability == DurabilityMode::Durable {
-            seg.file.sync_all()?;
+            file.sync_all()?;
         }
-        let sealed_path = boot_dir.join(format!(
-            "p{}_{:010}.zsp.sealed",
-            priority.as_u8(),
-            seg.seg_id
-        ));
-        drop(seg.file);
-        fs::rename(&seg.path, &sealed_path)?;
+        drop(file);
+
+        let sealed_path = boot_dir.join(format!("p{}_{seg_id:010}.zsp.sealed", priority.as_u8()));
+        fs::rename(&path, &sealed_path)?;
         if cfg.durability == DurabilityMode::Durable {
             sync_dir(boot_dir)?;
         }
@@ -689,17 +721,19 @@ impl ZeroTrackSpool {
         Ok(count)
     }
 
-    /// Commit a drained Realtime batch strictly by complete-frame prefix (P0-2).
-    /// Returns exact number of frames durably written and assigned monotonic `event_seq`.
+    /// Commit a drained Realtime batch strictly by complete-frame prefix directly into `p3` mmap (P0-2).
     fn commit_rt_batch(
         writer: &Arc<Mutex<WriterState>>,
+        cached_service_bytes: &AtomicU64,
         table_registry: &Arc<Mutex<HashMap<u32, String>>>,
         boot_dir: &Path,
-        service_dir: &Path,
         cfg: &SpoolConfig,
         events: &[DrainedRealtimeEvent],
     ) -> usize {
         if events.is_empty() {
+            return 0;
+        }
+        if cached_service_bytes.load(Ordering::Relaxed) >= cfg.max_service_disk_bytes {
             return 0;
         }
         let table_names: HashMap<u32, String> = table_registry.lock().clone();
@@ -707,14 +741,15 @@ impl ZeroTrackSpool {
         if st.closed {
             return 0;
         }
-        let used = Self::refresh_service_bytes(&mut st, service_dir);
-        if used >= cfg.max_service_disk_bytes {
-            return 0;
-        }
 
         let mut committed = 0usize;
         for ev in events {
             let Some(table) = table_names.get(&ev.table_id) else {
+                continue;
+            };
+            let Ok(frame_len) =
+                canonical_frame_len(table.len(), ev.user_id.len(), ev.payload.len())
+            else {
                 continue;
             };
             let seq = st.next_event_seq;
@@ -727,17 +762,14 @@ impl ZeroTrackSpool {
                 user_id: &ev.user_id,
                 payload: &ev.payload,
             };
-            st.scratch.clear();
-            if encode_frame_into(&mut st.scratch, &input).is_err() {
-                continue;
-            }
-            let frame_bytes = st.scratch.clone();
-            if Self::append_single_frame_locked(
+            if Self::append_frame_mmap_locked(
                 &mut st,
                 boot_dir,
                 cfg,
+                cached_service_bytes,
                 Priority::BestEffort,
-                &frame_bytes,
+                frame_len,
+                &input,
             )
             .is_err()
             {
@@ -757,6 +789,7 @@ impl ZeroTrackSpool {
         control_dir: PathBuf,
         notify_sock: PathBuf,
         writer: Arc<Mutex<WriterState>>,
+        cached_service_bytes: Arc<AtomicU64>,
         table_registry: Arc<Mutex<HashMap<u32, String>>>,
         rt_shared: Option<Arc<RealtimeRingShared>>,
         stop_flag: Arc<AtomicBool>,
@@ -766,32 +799,33 @@ impl ZeroTrackSpool {
         thread::Builder::new()
             .name("zt-spool-flush".into())
             .spawn(move || {
-                // Lower thread scheduling priority on Unix so background sealing never steals RTC cores.
-                // SAFETY: `setpriority` on current thread/process is safe.
+                // SAFETY: Lowering priority of background flusher is safe.
                 unsafe {
                     let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
                 }
                 let mut rt_buf: Vec<DrainedRealtimeEvent> = Vec::with_capacity(256);
                 let mut last_daemon_probe = Instant::now();
+                let mut last_quota_scan = Instant::now();
                 let mut last_drop_summary = Instant::now();
                 let mut last_drop_total = 0u64;
 
                 let tick_ms = if rt_shared.is_some() {
-                    cfg_clone.realtime.drain_interval_ms.clamp(5, 100)
+                    cfg_clone.realtime.drain_interval_ms.clamp(5, 50)
                 } else {
-                    cfg_clone.seal_interval_ms.min(200)
+                    CRITICAL_SEAL_DEBOUNCE_MS
                 };
 
                 while !stop_flag.load(Ordering::Acquire) {
+                    // 1. Drain Realtime Wait-Free RingBuffer into `p3` mmap
                     if let Some(ref rt) = rt_shared {
                         rt_buf.clear();
                         let n = rt.drain_batch(&mut rt_buf, cfg_clone.realtime.drain_batch_size);
                         if n > 0 {
                             let committed = Self::commit_rt_batch(
                                 &writer,
+                                &cached_service_bytes,
                                 &table_registry,
                                 &boot_dir,
-                                &service_dir,
                                 &cfg_clone,
                                 &rt_buf,
                             );
@@ -803,7 +837,9 @@ impl ZeroTrackSpool {
 
                         if cfg_clone.realtime.drop_summary_interval_ms > 0
                             && last_drop_summary.elapsed()
-                                >= Duration::from_millis(cfg_clone.realtime.drop_summary_interval_ms)
+                                >= Duration::from_millis(
+                                    cfg_clone.realtime.drop_summary_interval_ms,
+                                )
                         {
                             last_drop_summary = Instant::now();
                             let stats = rt.stats();
@@ -821,27 +857,31 @@ impl ZeroTrackSpool {
                                     stats.dropped_contended,
                                     stats.dropped_store_err
                                 );
-                                let mut st = writer.lock();
-                                if !st.closed {
-                                    let seq = st.next_event_seq;
-                                    let input = FrameInput {
-                                        priority: Priority::Normal,
-                                        flags: 0,
-                                        event_seq: seq,
-                                        event_time_ms: now_utc_ms(),
-                                        table: "_zt_realtime_drop_summary",
-                                        user_id: "",
-                                        payload: summary.as_bytes(),
-                                    };
-                                    st.scratch.clear();
-                                    if encode_frame_into(&mut st.scratch, &input).is_ok() {
-                                        let bytes = st.scratch.clone();
-                                        if Self::append_single_frame_locked(
+                                if let Ok(flen) = canonical_frame_len(
+                                    "_zt_realtime_drop_summary".len(),
+                                    0,
+                                    summary.len(),
+                                ) {
+                                    let mut st = writer.lock();
+                                    if !st.closed {
+                                        let seq = st.next_event_seq;
+                                        let input = FrameInput {
+                                            priority: Priority::Normal,
+                                            flags: 0,
+                                            event_seq: seq,
+                                            event_time_ms: now_utc_ms(),
+                                            table: "_zt_realtime_drop_summary",
+                                            user_id: "",
+                                            payload: summary.as_bytes(),
+                                        };
+                                        if Self::append_frame_mmap_locked(
                                             &mut st,
                                             &boot_dir,
                                             &cfg_clone,
+                                            &cached_service_bytes,
                                             Priority::Normal,
-                                            &bytes,
+                                            flen,
+                                            &input,
                                         )
                                         .is_ok()
                                         {
@@ -853,12 +893,13 @@ impl ZeroTrackSpool {
                         }
                     }
 
-                    // Time-based sealing so daemon consumes immutable `.zsp.sealed` promptly.
+                    // 2. Time-based sealing (`p0` Critical seals in <= 10ms; others in `seal_interval_ms`)
                     let mut sealed_any = false;
                     {
                         let mut st = writer.lock();
                         if !st.closed {
-                            let max_age = Duration::from_millis(cfg_clone.seal_interval_ms);
+                            let normal_age = Duration::from_millis(cfg_clone.seal_interval_ms);
+                            let crit_age = Duration::from_millis(CRITICAL_SEAL_DEBOUNCE_MS);
                             for p in [
                                 Priority::Critical,
                                 Priority::Urgent,
@@ -866,6 +907,11 @@ impl ZeroTrackSpool {
                                 Priority::BestEffort,
                             ] {
                                 let idx = p.as_u8() as usize;
+                                let max_age = if p == Priority::Critical {
+                                    crit_age
+                                } else {
+                                    normal_age
+                                };
                                 let due = st
                                     .active
                                     .get(idx)
@@ -885,7 +931,14 @@ impl ZeroTrackSpool {
                         poke_notify_socket(&notify_sock);
                     }
 
-                    // 15s lightweight Auto-Spawn liveness check when enabled (P1-3).
+                    // 3. Refresh service disk quota counter COMPLETELY OUTSIDE writer mutex!
+                    if last_quota_scan.elapsed() >= Duration::from_millis(500) {
+                        last_quota_scan = Instant::now();
+                        let actual = dir_size_bytes(&service_dir);
+                        cached_service_bytes.store(actual, Ordering::Relaxed);
+                    }
+
+                    // 4. 15s lightweight Auto-Spawn liveness check when enabled (P1-3).
                     if cfg_clone.auto_spawn_daemon
                         && last_daemon_probe.elapsed() >= Duration::from_secs(15)
                     {
@@ -920,26 +973,21 @@ impl Drop for ZeroTrackSpool {
     }
 }
 
-/// Write a full frame handling EINTR cleanly; returns Err on short write (0 bytes) or I/O error.
-fn write_exact_single(file: &mut File, mut buf: &[u8]) -> io::Result<()> {
-    while !buf.is_empty() {
-        match file.write(buf) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "short write to .zsp segment",
-                ));
-            }
-            Ok(n) => {
-                buf = buf
-                    .get(n..)
-                    .ok_or_else(|| io::Error::other("write slice out of range"))?;
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+/// Pre-allocate exact zero-filled backing space so `mmap` writes never trigger `SIGBUS` on ENOSPC.
+fn preallocate_zeroed_file(file: &File, size: u64) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `file` is a valid open writable file descriptor.
+        let rc = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, size as libc::off_t) };
+        if rc == 0 {
+            return Ok(());
+        }
+        // Fallback if filesystem returns EOPNOTSUPP (e.g. certain tmpfs/overlayfs setups)
+        if rc != libc::EOPNOTSUPP && rc != libc::EINVAL {
+            return Err(io::Error::from_raw_os_error(rc));
         }
     }
-    Ok(())
+    file.set_len(size)
 }
 
 fn dir_size_bytes(dir: &Path) -> u64 {
@@ -960,7 +1008,7 @@ fn dir_size_bytes(dir: &Path) -> u64 {
     sum
 }
 
-/// Lock-free, bounded stack-buffer writer for Panic Hook (P0-9).
+/// Lock-free, bounded stack-buffer writer for Panic Hook (P0-9). Zero heap allocation!
 fn write_panic_emergency_fd(fd: i32, info: &dyn std::fmt::Display) {
     struct StackBuf {
         buf: [u8; 2048],
@@ -972,7 +1020,6 @@ fn write_panic_emergency_fd(fd: i32, info: &dyn std::fmt::Display) {
                 if self.len >= self.buf.len() - 2 {
                     break;
                 }
-                // Escape JSON control/quote chars on the fly with zero heap allocation
                 if b == b'"' || b == b'\\' {
                     if self.len + 2 >= self.buf.len() - 2 {
                         break;
@@ -1007,9 +1054,6 @@ fn write_panic_emergency_fd(fd: i32, info: &dyn std::fmt::Display) {
         buf: [0u8; 2048],
         len: 0,
     };
-    let _ = std::fmt::Write::write_fmt(&mut sb, format_args!("{{\"ts\":{ts},\"pid\":{pid},\"panic\":\""));
-    // Fix unescaped JSON prefix: write raw header directly into stack buffer without heap alloc
-    sb.len = 0;
     let mut raw_header = [0u8; 96];
     struct RawBuf<'a>(&'a mut [u8], usize);
     impl std::fmt::Write for RawBuf<'_> {
@@ -1024,7 +1068,10 @@ fn write_panic_emergency_fd(fd: i32, info: &dyn std::fmt::Display) {
         }
     }
     let mut hdr = RawBuf(&mut raw_header, 0);
-    let _ = std::fmt::Write::write_fmt(&mut hdr, format_args!("{{\"ts\":{ts},\"pid\":{pid},\"panic\":\""));
+    let _ = std::fmt::Write::write_fmt(
+        &mut hdr,
+        format_args!("{{\"ts\":{ts},\"pid\":{pid},\"panic\":\""),
+    );
     let hdr_len = hdr.1;
     if let (Some(dst), Some(src)) = (sb.buf.get_mut(0..hdr_len), raw_header.get(0..hdr_len)) {
         dst.copy_from_slice(src);

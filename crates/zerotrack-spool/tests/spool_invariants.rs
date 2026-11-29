@@ -122,6 +122,16 @@ fn sealed_vs_orphan_truncated_tail_rules() {
     assert_eq!(parsed.frames.len(), 3);
     assert_eq!(parsed.valid_bytes, valid_end);
     assert_eq!(parsed.truncated_tail_bytes, 12);
+
+    // Pre-allocated mmap zero-filled tail is CLEAN EOF for orphan active segment (0 corrupted!)
+    // while strictly rejected for sealed immutable segment!
+    let mut mmap_like = seg[..valid_end].to_vec();
+    mmap_like.resize(valid_end + 4096, 0);
+    assert!(parse_segment_frames(&mmap_like, false).is_err());
+    let clean_orphan = parse_segment_frames(&mmap_like, true).expect("clean zero-sentinel orphan");
+    assert_eq!(clean_orphan.frames.len(), 3);
+    assert_eq!(clean_orphan.valid_bytes, valid_end);
+    assert_eq!(clean_orphan.truncated_tail_bytes, 0);
 }
 
 #[test]

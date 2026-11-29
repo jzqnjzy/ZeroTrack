@@ -10,6 +10,7 @@ description = "Ultra-thin ZeroTrack backend local Spool SDK (ZSP1, zero network/
 crc32fast.workspace = true
 getrandom.workspace = true
 libc.workspace = true
+memmap2.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
