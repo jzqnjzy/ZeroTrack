@@ -50,9 +50,10 @@ def read_proc_cpu_ticks(pid: int):
 
 
 def classify_process(cmdline: str) -> str:
-    if "/tmp/zt_soak_12h/bin/zerotrack-daemon" in cmdline:
+    argv0 = cmdline.split(" ", 1)[0]
+    if argv0.endswith("/zerotrack-daemon") or argv0 == "zerotrack-daemon":
         return "zerotrack-daemon"
-    if "/tmp/zt_soak_12h/bin/zerotrack_spool_bench" in cmdline:
+    if argv0.endswith("/zerotrack_spool_bench") or argv0 == "zerotrack_spool_bench":
         if "--service zero-rtc-server" in cmdline:
             if "--tag burst_" in cmdline:
                 return "sdk:burst"
@@ -66,7 +67,7 @@ def classify_process(cmdline: str) -> str:
         if "--service billing-svc" in cmdline:
             return "sdk:bill_durable"
         return "sdk:other"
-    if "zt-ingest" in cmdline and "systemd" not in cmdline:
+    if argv0.endswith("/zt-ingest") or argv0 == "zt-ingest":
         return "zt-ingest"
     return ""
 
