@@ -31,7 +31,8 @@ ZeroTrack 是一个基于 **Rust** 构建的跨终端高可靠埋点记录与自
 | [ZEROTRACK_DAEMON_ARCHITECTURE_CODEX_REVIEW.md](./docs/ZEROTRACK_DAEMON_ARCHITECTURE_CODEX_REVIEW.md) | archive | `zerotrack-daemon` v1.1 形式化反例评审归档（`codex-p`），v1.2 已逐项闭环修订 |
 | [ARCHITECTURE_REVIEW_V0.1.md](./docs/ARCHITECTURE_REVIEW_V0.1.md) | archive | 第一轮深度评审归档（`claude-glm-p`） |
 | [ARCHITECTURE_REVIEW_V0.2_CODEX.md](./docs/ARCHITECTURE_REVIEW_V0.2_CODEX.md) | archive | 第二轮形式化反例评审归档（`codex-p`），v0.3 已逐项验证并修复全部 P0/P1/P2 |
-| [ZeroTrack Usage SKILL](./.agents/skills/zerotrack/SKILL.md) | skill | **AI Agent / 开发者快速上手技能**：Android / iOS / C / Rust 接入示例、原生库编译、`zt-ingest` 服务端部署与端云对账排障 |
+| [ZeroTrack Usage SKILL](./.agents/skills/zerotrack/SKILL.md) | skill | **AI Agent / 开发者快速上手技能**：Android / iOS / C / Rust 客户端接入示例、原生库编译、`zt-ingest` 服务端部署与端云对账排障 |
+| [ZeroTrack Server SDK SKILL](./.agents/skills/zerotrack-server-sdk/SKILL.md) | skill | **服务端埋点 SDK 使用与生产部署技能**：`zerotrack-spool` 接入、`zerotrack-daemon` Auto-Spawn/systemd 部署避坑、实测性能容量参考与运维排障 |
 
 ---
 

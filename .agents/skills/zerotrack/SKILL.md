@@ -313,3 +313,4 @@ LIMIT 20;
 - 服务端微批、去重与健康视图设计：`docs/SERVER_INGEST_ARCHITECTURE.md`
 - 多节点 Rust 后端埋点与日志集中上报架构：`docs/BACKEND_TELEMETRY_ARCHITECTURE.md`（配套 DDL：`migrations/clickhouse/004_backend_telemetry.sql`）
 - 服务端终极工业架构（极薄 `zerotrack-spool` + 自动拉起 `zerotrack-daemon`）：`docs/ZEROTRACK_DAEMON_ARCHITECTURE.md`
+- 服务端 SDK 使用与生产部署专项 Skill：`.agents/skills/zerotrack-server-sdk/SKILL.md`
