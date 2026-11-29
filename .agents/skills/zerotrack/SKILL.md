@@ -311,3 +311,4 @@ LIMIT 20;
 - 自动智能上报与并发窗口状态机：`docs/SMART_UPLOAD_PROTOCOL.md`、`docs/CONCURRENT_UPLOAD_AND_OPTIMIZATION_PLAN.md`
 - Realtime Wait-Free 通道设计：`docs/REALTIME_WAITFREE_CHANNEL_DESIGN.md`
 - 服务端微批、去重与健康视图设计：`docs/SERVER_INGEST_ARCHITECTURE.md`
+- 多节点 Rust 后端埋点与日志集中上报架构：`docs/BACKEND_TELEMETRY_ARCHITECTURE.md`（配套 DDL：`migrations/clickhouse/004_backend_telemetry.sql`）
