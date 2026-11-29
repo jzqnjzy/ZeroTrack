@@ -216,6 +216,81 @@ fn cmd_golden_demo(dir: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn collect_zsp_files(path: &std::path::Path, out: &mut Vec<PathBuf>) {
+    if path.is_file() {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.ends_with(".zsp") || name.ends_with(".zsp.sealed") {
+            out.push(path.to_path_buf());
+        }
+        return;
+    }
+    if let Ok(rd) = fs::read_dir(path) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if !entry.file_name().to_string_lossy().starts_with('.') {
+                    collect_zsp_files(&p, out);
+                }
+            } else {
+                collect_zsp_files(&p, out);
+            }
+        }
+    }
+}
+
+fn cmd_spool_inspect(target: &str, tail_n: Option<usize>) -> Result<(), String> {
+    let root = PathBuf::from(target);
+    if !root.exists() {
+        return Err(format!("path does not exist: {target}"));
+    }
+    let mut files = Vec::new();
+    collect_zsp_files(&root, &mut files);
+    files.sort();
+
+    let mut all_lines = Vec::new();
+    let mut total_truncated_bytes = 0usize;
+    for f in &files {
+        let bytes = fs::read(f).map_err(|e| format!("read {}: {e}", f.display()))?;
+        let allow_trunc = !f.to_string_lossy().ends_with(".zsp.sealed");
+        match zerotrack_spool::parse_segment_frames(&bytes, allow_trunc) {
+            Ok(parsed) => {
+                total_truncated_bytes += parsed.truncated_tail_bytes;
+                for fr in parsed.frames {
+                    let payload_str = String::from_utf8_lossy(&fr.payload);
+                    all_lines.push(format!(
+                        "[{}] seq={} prio={:?} ts={} table={} user={} payload={}",
+                        f.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+                        fr.event_seq,
+                        fr.priority,
+                        fr.event_time_ms,
+                        fr.table,
+                        fr.user_id,
+                        payload_str
+                    ));
+                }
+            }
+            Err(e) => {
+                all_lines.push(format!("[{}] CORRUPTED: {e}", f.display()));
+            }
+        }
+    }
+
+    let start = match tail_n {
+        Some(n) if n < all_lines.len() => all_lines.len() - n,
+        _ => 0,
+    };
+    println!(
+        "=== ZeroTrack Spool Inspect ({} files, {} frames, truncated_tail={}B) ===",
+        files.len(),
+        all_lines.len(),
+        total_truncated_bytes
+    );
+    for line in &all_lines[start..] {
+        println!("{line}");
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(String::as_str) {
@@ -236,10 +311,21 @@ fn main() -> ExitCode {
             Some(d) => cmd_golden_demo(d),
             None => Err("usage: zt-cli golden-demo <dir>".into()),
         },
+        Some("spool-inspect") => match args.get(2) {
+            Some(p) => {
+                let tail_n = args
+                    .windows(2)
+                    .find(|w| w[0] == "--tail")
+                    .and_then(|w| w[1].parse::<usize>().ok());
+                cmd_spool_inspect(p, tail_n)
+            }
+            None => Err("usage: zt-cli spool-inspect <zsp-file-or-dir> [--tail N]".into()),
+        },
         _ => {
             println!("ZeroTrack CLI (v0.3)");
             println!("  zt-cli inspect-mmap <active.mmap>");
             println!("  zt-cli inspect-segment <seg.zts> [app_id install_id_hex key_hex]");
+            println!("  zt-cli spool-inspect <zsp-file-or-dir> [--tail N]");
             println!("  zt-cli golden-demo <output_dir>");
             Ok(())
         }

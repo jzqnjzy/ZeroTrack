@@ -1,0 +1,23 @@
+[package]
+name = "zerotrack-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "ZeroTrack per-host spool uploader daemon with persisted nonce reservation, immutable ciphertext manifest, and orphan reaping"
+
+[dependencies]
+zerotrack-proto.workspace = true
+zerotrack-spool.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true
+zt-ingest = { path = "../zt-ingest" }

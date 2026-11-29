@@ -10,5 +10,6 @@ description = "ZeroTrack offline decoder, inspector, and golden-demo verifier CL
 zerotrack-proto.workspace = true
 zerotrack-store-mmap.workspace = true
 zerotrack-core.workspace = true
+zerotrack-spool.workspace = true
 serde_json.workspace = true
 libc.workspace = true

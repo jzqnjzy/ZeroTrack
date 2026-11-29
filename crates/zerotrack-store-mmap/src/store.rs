@@ -121,14 +121,18 @@ struct PersistedMeta {
     next_segment_id: u64,
     snapshot_rev: u64,
     buffer_gen_counter: u64,
+    /// Monotonic persisted upper bound for `NonceDomain::Recovery` chunk counters so repeated
+    /// crash-during-recovery cycles on the same `old_boot_id` never reuse `(K, nonce)`.
+    recovery_nonce_hi: u64,
 }
 
 impl PersistedMeta {
-    fn encode(&self) -> [u8; 24] {
-        let mut out = [0u8; 24];
+    fn encode(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
         out[0..8].copy_from_slice(&self.next_segment_id.to_le_bytes());
         out[8..16].copy_from_slice(&self.snapshot_rev.to_le_bytes());
         out[16..24].copy_from_slice(&self.buffer_gen_counter.to_le_bytes());
+        out[24..32].copy_from_slice(&self.recovery_nonce_hi.to_le_bytes());
         out
     }
 
@@ -139,10 +143,16 @@ impl PersistedMeta {
         let s = bytes.get(0..8)?.try_into().ok()?;
         let r = bytes.get(8..16)?.try_into().ok()?;
         let g = bytes.get(16..24)?.try_into().ok()?;
+        let rn = if bytes.len() >= 32 {
+            u64::from_le_bytes(bytes.get(24..32)?.try_into().ok()?)
+        } else {
+            0
+        };
         Some(Self {
             next_segment_id: u64::from_le_bytes(s),
             snapshot_rev: u64::from_le_bytes(r),
             buffer_gen_counter: u64::from_le_bytes(g),
+            recovery_nonce_hi: rn,
         })
     }
 }
@@ -444,17 +454,70 @@ fn atomic_write_file_opts(path: &Path, bytes: &[u8], do_fsync: bool) -> Result<(
 
 fn load_or_create_install_id(root_dir: &Path) -> Result<[u8; 16], StorageError> {
     let id_path = root_dir.join("install_id.bin");
-    if let Ok(bytes) = fs::read(&id_path) {
+    let read_valid = |p: &Path| -> Option<[u8; 16]> {
+        let bytes = fs::read(p).ok()?;
         if bytes.len() == 16 {
-            let arr: [u8; 16] = bytes
-                .try_into()
-                .map_err(|_| StorageError::Corrupted("install_id len".into()))?;
-            return Ok(arr);
+            bytes.try_into().ok()
+        } else {
+            None
+        }
+    };
+    if let Some(arr) = read_valid(&id_path) {
+        return Ok(arr);
+    }
+
+    let id = random_uuid_v4()?;
+    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = id;
+    let rand_suffix = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+    let tmp = root_dir.join(format!(
+        ".install_id.{}.{:016x}.tmp",
+        std::process::id(),
+        rand_suffix
+    ));
+    {
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        f.write_all(&id)?;
+        f.sync_all()?;
+    }
+
+    // Atomic publish-if-absent via hard_link so concurrent first-boot processes never overwrite
+    // each other's install_id. On AlreadyExists, discard our tmp and read the winner.
+    match fs::hard_link(&tmp, &id_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp);
+            sync_dir(root_dir)?;
+            Ok(id)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp);
+            read_valid(&id_path)
+                .ok_or_else(|| StorageError::Corrupted("install_id winner unreadable".into()))
+        }
+        Err(_) => {
+            // Fallback for filesystems that disallow hard links: O_CREAT|O_EXCL create_new.
+            let _ = fs::remove_file(&tmp);
+            match OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&id_path)
+            {
+                Ok(mut f) => {
+                    f.write_all(&id)?;
+                    f.sync_all()?;
+                    sync_dir(root_dir)?;
+                    Ok(id)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_valid(&id_path)
+                    .ok_or_else(|| {
+                        StorageError::Corrupted("install_id winner unreadable".into())
+                    }),
+                Err(e) => Err(StorageError::Io(e.to_string())),
+            }
         }
     }
-    let id = random_uuid_v4()?;
-    atomic_write_file(&id_path, &id)?;
-    Ok(id)
 }
 
 fn segment_filename(priority: Priority, segment_id: SegmentId) -> String {
@@ -496,6 +559,7 @@ impl MmapStore {
                 next_segment_id: 1,
                 snapshot_rev: 0,
                 buffer_gen_counter: 1,
+                recovery_nonce_hi: 0,
             });
         if meta.next_segment_id == 0 {
             meta.next_segment_id = 1;
@@ -529,6 +593,7 @@ impl MmapStore {
 
         let pending_status_sync_boots =
             Self::load_status_syncs(&proc_dir.join("pending_sync_boots.bin"));
+        let recovery_start_ctr = meta.recovery_nonce_hi;
         let mut inner = StoreInner {
             cfg,
             proc_dir,
@@ -542,7 +607,7 @@ impl MmapStore {
             next_event_seq: 1,
             next_lease_gen: 1,
             chunk_counter: 0,
-            recovery_chunk_counter: 0,
+            recovery_chunk_counter: recovery_start_ctr,
             active_bufs,
             current_buf_idx: 0,
             be_active_bufs,
@@ -1567,6 +1632,25 @@ impl StoreInner {
             }
         }
 
+        if !recovered_batches.is_empty() {
+            // Reserve a persisted non-overlapping nonce block BEFORE encrypting any recovered
+            // frames with `NonceDomain::Recovery`, so repeated crash-during-recovery cycles on
+            // the same `old_boot_id` never reuse `(K, nonce)`.
+            let estimated_chunks: u64 = recovered_batches
+                .iter()
+                .map(|(_, frames)| (frames.len() as u64).max(4))
+                .sum::<u64>()
+                .max(1024);
+            let reserve = estimated_chunks.saturating_add(1024);
+            self.recovery_chunk_counter = self.meta.recovery_nonce_hi;
+            self.meta.recovery_nonce_hi = self
+                .meta
+                .recovery_nonce_hi
+                .checked_add(reserve)
+                .ok_or_else(|| StorageError::Corrupted("recovery nonce counter exhausted".into()))?;
+            self.persist_meta()?;
+        }
+
         for (old_boot_id, frames) in recovered_batches {
             let max_frame_seq = frames.iter().map(|f| f.event_seq).max().unwrap_or(0);
             let entry = self.touch_boot_ledger(old_boot_id);
@@ -1583,6 +1667,15 @@ impl StoreInner {
                 })
                 .collect();
             self.seal_events_by_priority(&old_boot_id, &events, NonceDomain::Recovery, true)?;
+            if self.recovery_chunk_counter >= self.meta.recovery_nonce_hi {
+                self.meta.recovery_nonce_hi = self
+                    .recovery_chunk_counter
+                    .checked_add(1024)
+                    .ok_or_else(|| {
+                        StorageError::Corrupted("recovery nonce counter exhausted".into())
+                    })?;
+                self.persist_meta()?;
+            }
         }
 
         // Step 4: Reinitialize active buffers (Core + isolated BE if present)

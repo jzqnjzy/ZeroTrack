@@ -4,10 +4,13 @@ members = [
     "crates/zerotrack-proto",
     "crates/zerotrack-store-mmap",
     "crates/zerotrack-core",
+    "crates/zerotrack-spool",
     "bindings/zerotrack-c",
     "bindings/zerotrack-uniffi",
     "tools/zt-cli",
     "tools/zt-ingest",
+    "tools/zerotrack-launcher",
+    "tools/zerotrack-daemon",
 ]
 
 [workspace.package]
@@ -20,6 +23,7 @@ rust-version = "1.80"
 zerotrack-proto = { path = "crates/zerotrack-proto" }
 zerotrack-store-mmap = { path = "crates/zerotrack-store-mmap" }
 zerotrack-core = { path = "crates/zerotrack-core" }
+zerotrack-spool = { path = "crates/zerotrack-spool" }
 
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 aes-gcm = { version = "0.10", default-features = false, features = ["alloc", "aes"] }

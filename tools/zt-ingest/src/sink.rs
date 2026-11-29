@@ -397,12 +397,24 @@ impl ClickHouseHttpSink {
                 match req.send().await {
                     Ok(resp) => {
                         let status = resp.status();
-                        let body = resp.text().await.unwrap_or_default();
-                        if status.is_success() && !body.contains("DB::Exception") && !body.contains("Code:") {
-                            ok = true;
-                            break;
+                        match resp.text().await {
+                            Ok(body) => {
+                                if status.is_success()
+                                    && !body.contains("DB::Exception")
+                                    && !body.contains("Code:")
+                                {
+                                    ok = true;
+                                    break;
+                                }
+                                last_err =
+                                    format!("clickhouse {base} insert failed ({status}): {body}");
+                            }
+                            Err(e) => {
+                                last_err = format!(
+                                    "clickhouse {base} insert body read failed ({status}): {e}"
+                                );
+                            }
                         }
-                        last_err = format!("clickhouse {base} insert failed ({status}): {body}");
                     }
                     Err(e) => {
                         last_err = format!("clickhouse {base} request failed: {e}");
@@ -458,12 +470,25 @@ impl ClickHouseHttpSink {
                 match req.send().await {
                     Ok(resp) => {
                         let status = resp.status();
-                        let body = resp.text().await.unwrap_or_default();
-                        if status.is_success() && !body.contains("DB::Exception") && !body.contains("Code:") {
-                            ok = true;
-                            break;
+                        match resp.text().await {
+                            Ok(body) => {
+                                if status.is_success()
+                                    && !body.contains("DB::Exception")
+                                    && !body.contains("Code:")
+                                {
+                                    ok = true;
+                                    break;
+                                }
+                                last_err = format!(
+                                    "clickhouse {base} status-sync insert failed ({status}): {body}"
+                                );
+                            }
+                            Err(e) => {
+                                last_err = format!(
+                                    "clickhouse {base} status-sync body read failed ({status}): {e}"
+                                );
+                            }
                         }
-                        last_err = format!("clickhouse {base} status-sync insert failed ({status}): {body}");
                     }
                     Err(e) => {
                         last_err = format!("clickhouse {base} status-sync request failed: {e}");

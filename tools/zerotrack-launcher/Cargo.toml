@@ -1,0 +1,10 @@
+[package]
+name = "zerotrack-launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Single-threaded posix_spawn helper to safely detach and launch zerotrack-daemon"
+
+[dependencies]
+libc.workspace = true

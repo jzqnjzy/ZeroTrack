@@ -1,0 +1,1044 @@
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use parking_lot::{Condvar, Mutex};
+use thiserror::Error;
+
+use crate::frame::{
+    encode_frame_into, FrameError, FrameInput, Priority, FLAG_REALTIME_ORIGIN,
+    MAX_TABLE_NAME_LEN,
+};
+use crate::meta::{
+    atomic_write_file, current_hostname, hex_encode_16, load_or_create_host_install_id,
+    now_utc_ms, random_uuid_v4, sanitize_name, sync_dir, BootMeta, BOOT_META_SCHEMA_VER,
+};
+use crate::realtime::{
+    DrainedRealtimeEvent, RealtimeConfig, RealtimeProducerHandle, RealtimeRingShared, RealtimeStats,
+};
+use crate::spawn::{ensure_daemon_spawned, poke_notify_socket};
+
+/// Active segment cap strictly below `zerotrack-proto` 1 MiB segment raw limit (P0-4).
+pub const DEFAULT_SEGMENT_MAX_BYTES: usize = 512 * 1024;
+pub const MAX_ALLOWED_SEGMENT_BYTES: usize = 900 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurabilityMode {
+    /// Process-crash / SIGKILL zero-loss within quota (OS Page Cache).
+    Standard,
+    /// Power-loss durable: calls `fdatasync(file)` & `fsync(dir)` before returning `Ok`.
+    Durable,
+}
+
+#[derive(Debug, Clone)]
+pub struct SpoolConfig {
+    pub root_dir: PathBuf,
+    pub service: String,
+    pub app_id: String,
+    pub process_tag: String,
+    pub key_id: u16,
+    pub default_endpoints: Vec<String>,
+    pub durability: DurabilityMode,
+    pub segment_max_bytes: usize,
+    pub seal_interval_ms: u64,
+    /// Pre-write soft disk quota for this service dir (SDK NEVER unlinks segments; P0-8).
+    pub max_service_disk_bytes: u64,
+    pub realtime: RealtimeConfig,
+    /// Optional Auto-Spawn (single-UID unmanaged mode via `posix_spawn` + `zerotrack-launcher`).
+    pub auto_spawn_daemon: bool,
+    pub launcher_bin_path: PathBuf,
+    pub daemon_bin_path: PathBuf,
+    pub daemon_config_path: Option<PathBuf>,
+    pub auto_exit_idle_secs: u64,
+}
+
+impl Default for SpoolConfig {
+    fn default() -> Self {
+        let uid = unsafe { libc::geteuid() };
+        Self {
+            root_dir: PathBuf::from(format!("/var/spool/zerotrack-{uid}")),
+            service: "default-service".into(),
+            app_id: "zerotrack-srv".into(),
+            process_tag: "main".into(),
+            key_id: 1,
+            default_endpoints: Vec::new(),
+            durability: DurabilityMode::Standard,
+            segment_max_bytes: DEFAULT_SEGMENT_MAX_BYTES,
+            seal_interval_ms: 500,
+            max_service_disk_bytes: 2 * 1024 * 1024 * 1024,
+            realtime: RealtimeConfig::default(),
+            auto_spawn_daemon: false,
+            launcher_bin_path: PathBuf::from("/usr/local/libexec/zerotrack-launcher"),
+            daemon_bin_path: PathBuf::from("/usr/local/bin/zerotrack-daemon"),
+            daemon_config_path: None,
+            auto_exit_idle_secs: 600,
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum SpoolError {
+    #[error("frame encoding error: {0}")]
+    Frame(#[from] FrameError),
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("spool handle inherited across fork() (owner pid={owner}, current pid={current}); call ZeroTrackSpool::init() in child")]
+    ForkedProcess { owner: u32, current: u32 },
+    #[error("spool is closed")]
+    Closed,
+    #[error("service spool quota exceeded ({used_bytes} >= {limit_bytes})")]
+    QuotaExceeded { used_bytes: u64, limit_bytes: u64 },
+    #[error("invalid argument: {0}")]
+    InvalidArg(String),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CloseReport {
+    pub sealed_segments: usize,
+    pub rt_drained: u64,
+    pub rt_remaining_approx: bool,
+    pub last_event_seq: u64,
+    pub completed_within_timeout: bool,
+    pub elapsed_ms: u64,
+}
+
+struct ActiveSegment {
+    seg_id: u64,
+    path: PathBuf,
+    file: File,
+    bytes_written: usize,
+    frame_count: u32,
+    opened_at: Instant,
+}
+
+struct WriterState {
+    closed: bool,
+    next_event_seq: u64,
+    next_seg_id: u64,
+    active: [Option<ActiveSegment>; Priority::COUNT],
+    last_quota_check: Instant,
+    cached_service_bytes: u64,
+    scratch: Vec<u8>,
+}
+
+/// Global lock-free panic FD slot (P0-9: Panic Hook NEVER acquires Spool mutex or calls `tracing`).
+static PANIC_EMERGENCY_FD: AtomicI32 = AtomicI32::new(-1);
+
+thread_local! {
+    static IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
+}
+
+pub struct ZeroTrackSpool {
+    owner_pid: u32,
+    cfg: SpoolConfig,
+    install_id: [u8; 16],
+    boot_id: [u8; 16],
+    service_dir: PathBuf,
+    boot_dir: PathBuf,
+    control_dir: PathBuf,
+    notify_sock: PathBuf,
+    /// Held exclusively (`flock(LOCK_EX)`) for the entire lifetime of this boot (P0-1).
+    _writer_lock: File,
+    panic_file: File,
+    writer: Arc<Mutex<WriterState>>,
+    table_registry: Arc<Mutex<HashMap<u32, String>>>,
+    table_ids_by_name: Mutex<HashMap<String, u32>>,
+    next_table_id: Mutex<u32>,
+    rt_shared: Option<Arc<RealtimeRingShared>>,
+    stop_flag: Arc<AtomicBool>,
+    flusher_wake: Arc<(Mutex<bool>, Condvar)>,
+    flusher_join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ZeroTrackSpool {
+    /// Initialize a new `ZeroTrackSpool` boot using Staging -> `flock` -> Atomic Publish (P0-1).
+    pub fn init(mut cfg: SpoolConfig) -> Result<Self, SpoolError> {
+        if cfg.app_id.trim().is_empty() {
+            return Err(SpoolError::InvalidArg("app_id must not be empty".into()));
+        }
+        cfg.service = sanitize_name(&cfg.service, "default-service");
+        cfg.process_tag = sanitize_name(&cfg.process_tag, "main");
+        cfg.segment_max_bytes = cfg
+            .segment_max_bytes
+            .clamp(4 * 1024, MAX_ALLOWED_SEGMENT_BYTES);
+        cfg.seal_interval_ms = cfg.seal_interval_ms.clamp(20, 60_000);
+
+        let control_dir = cfg.root_dir.join("control");
+        let spool_base = cfg.root_dir.join("spool");
+        let service_dir = spool_base.join(&cfg.service);
+        let staging_root = service_dir.join(".staging");
+        fs::create_dir_all(&control_dir)?;
+        fs::create_dir_all(&staging_root)?;
+
+        // P0-4: Atomic publish-if-absent host_install_id (never overwrites concurrent winner)
+        let install_id = load_or_create_host_install_id(&control_dir)?;
+        let boot_id = random_uuid_v4()?;
+        let install_id_hex = hex_encode_16(&install_id);
+        let boot_id_hex = hex_encode_16(&boot_id);
+        let owner_pid = std::process::id();
+
+        // P0-1: Create invisible staging dir, acquire writer.lock EX BEFORE publishing!
+        let [r0, r1, r2, r3, ..] = boot_id;
+        let rand_tag = u32::from_le_bytes([r0, r1, r2, r3]);
+        let staging_dir = staging_root.join(format!("p{owner_pid}_{rand_tag:08x}"));
+        fs::create_dir(&staging_dir)?;
+
+        let lock_path = staging_dir.join("writer.lock");
+        let writer_lock = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(&lock_path)?;
+        // SAFETY: `writer_lock` is a valid open fd.
+        let flock_rc =
+            unsafe { libc::flock(writer_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if flock_rc != 0 {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(SpoolError::Io(io::Error::last_os_error()));
+        }
+
+        // Pre-open lock-free emergency panic fd (`O_CLOEXEC | O_APPEND`) inside staging dir
+        let panic_path = staging_dir.join(".panic.emergency");
+        let panic_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(&panic_path)?;
+
+        let meta = BootMeta {
+            schema_ver: BOOT_META_SCHEMA_VER,
+            app_id: cfg.app_id.clone(),
+            install_id_hex,
+            boot_id_hex: boot_id_hex.clone(),
+            key_id: cfg.key_id,
+            service: cfg.service.clone(),
+            process_tag: cfg.process_tag.clone(),
+            host: current_hostname(),
+            pid: owner_pid,
+            created_at_ms: now_utc_ms(),
+            default_endpoints: cfg.default_endpoints.clone(),
+        };
+        let meta_bytes = serde_json::to_vec_pretty(&meta)
+            .map_err(|e| SpoolError::InvalidArg(format!("serialize meta.json: {e}")))?;
+        atomic_write_file(&staging_dir.join("meta.json"), &meta_bytes)?;
+        sync_dir(&staging_dir)?;
+
+        // Atomic publish: rename staging_dir -> <service>/<process_tag>__<boot_id_hex>
+        let boot_dir = service_dir.join(format!("{}__{boot_id_hex}", cfg.process_tag));
+        if boot_dir.exists() {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(SpoolError::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "boot directory collision",
+            )));
+        }
+        fs::rename(&staging_dir, &boot_dir)?;
+        sync_dir(&service_dir)?;
+
+        if cfg.auto_spawn_daemon {
+            let _ = ensure_daemon_spawned(
+                &control_dir,
+                &cfg.launcher_bin_path,
+                &cfg.daemon_bin_path,
+                &cfg.root_dir,
+                cfg.daemon_config_path.as_deref(),
+                cfg.auto_exit_idle_secs,
+            );
+        }
+
+        let notify_sock = control_dir.join(".notify.sock");
+        let writer = Arc::new(Mutex::new(WriterState {
+            closed: false,
+            next_event_seq: 1,
+            next_seg_id: 1,
+            active: [None, None, None, None],
+            last_quota_check: Instant::now() - Duration::from_secs(10),
+            cached_service_bytes: 0,
+            scratch: Vec::with_capacity(8192),
+        }));
+
+        let rt_shared = if cfg.realtime.enabled {
+            Some(Arc::new(RealtimeRingShared::new(&cfg.realtime)))
+        } else {
+            None
+        };
+        let table_registry = Arc::new(Mutex::new(HashMap::new()));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let flusher_wake = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let join = Self::spawn_flusher_thread(
+            &cfg,
+            boot_dir.clone(),
+            service_dir.clone(),
+            control_dir.clone(),
+            notify_sock.clone(),
+            Arc::clone(&writer),
+            Arc::clone(&table_registry),
+            rt_shared.clone(),
+            Arc::clone(&stop_flag),
+            Arc::clone(&flusher_wake),
+        )?;
+
+        Ok(Self {
+            owner_pid,
+            cfg,
+            install_id,
+            boot_id,
+            service_dir,
+            boot_dir,
+            control_dir,
+            notify_sock,
+            _writer_lock: writer_lock,
+            panic_file,
+            writer,
+            table_registry,
+            table_ids_by_name: Mutex::new(HashMap::new()),
+            next_table_id: Mutex::new(1),
+            rt_shared,
+            stop_flag,
+            flusher_wake,
+            flusher_join: Mutex::new(Some(join)),
+        })
+    }
+
+    pub fn install_id(&self) -> [u8; 16] {
+        self.install_id
+    }
+
+    pub fn boot_id(&self) -> [u8; 16] {
+        self.boot_id
+    }
+
+    pub fn boot_dir(&self) -> &Path {
+        &self.boot_dir
+    }
+
+    pub fn control_dir(&self) -> &Path {
+        &self.control_dir
+    }
+
+    /// Check that we have not been inherited across `fork()` (P0-2).
+    #[inline]
+    fn check_owner_pid(&self) -> Result<(), SpoolError> {
+        let cur = std::process::id();
+        if cur != self.owner_pid {
+            return Err(SpoolError::ForkedProcess {
+                owner: self.owner_pid,
+                current: cur,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn register_table(&self, table_name: &str) -> Result<u32, SpoolError> {
+        self.check_owner_pid()?;
+        if table_name.is_empty() || table_name.len() > MAX_TABLE_NAME_LEN {
+            return Err(SpoolError::Frame(FrameError::InvalidTableLen(
+                table_name.len(),
+            )));
+        }
+        let mut by_name = self.table_ids_by_name.lock();
+        if let Some(&id) = by_name.get(table_name) {
+            return Ok(id);
+        }
+        let mut next_id = self.next_table_id.lock();
+        let id = *next_id;
+        *next_id = next_id.saturating_add(1);
+        by_name.insert(table_name.to_string(), id);
+        self.table_registry.lock().insert(id, table_name.to_string());
+        Ok(id)
+    }
+
+    pub fn realtime_handle(&self) -> Option<RealtimeProducerHandle> {
+        self.rt_shared.as_ref().map(|shared| RealtimeProducerHandle {
+            shared: Arc::clone(shared),
+        })
+    }
+
+    pub fn realtime_stats(&self) -> RealtimeStats {
+        self.rt_shared
+            .as_ref()
+            .map(|r| r.stats())
+            .unwrap_or_default()
+    }
+
+    /// Core channel track (`Critical` / `Urgent` / `Normal`).
+    /// Rejects `BestEffort` (use `realtime_handle()`), non-UTF-8 payloads (P2-2), and forked child calls (P0-2).
+    pub fn track(
+        &self,
+        table: &str,
+        user_id: &str,
+        payload: &[u8],
+        priority: Priority,
+    ) -> Result<u64, SpoolError> {
+        self.check_owner_pid()?;
+        if priority == Priority::BestEffort {
+            return Err(SpoolError::InvalidArg(
+                "BestEffort events must use realtime_handle()".into(),
+            ));
+        }
+        let now = now_utc_ms();
+        let seq = {
+            let mut st = self.writer.lock();
+            if st.closed {
+                return Err(SpoolError::Closed);
+            }
+            // P0-8: Pre-write quota rejection (SDK NEVER unlinks published segments)
+            if priority != Priority::Critical {
+                let used = Self::refresh_service_bytes(&mut st, &self.service_dir);
+                if used >= self.cfg.max_service_disk_bytes {
+                    return Err(SpoolError::QuotaExceeded {
+                        used_bytes: used,
+                        limit_bytes: self.cfg.max_service_disk_bytes,
+                    });
+                }
+            }
+            let seq = st.next_event_seq;
+            let input = FrameInput {
+                priority,
+                flags: 0,
+                event_seq: seq,
+                event_time_ms: now,
+                table,
+                user_id,
+                payload,
+            };
+            st.scratch.clear();
+            encode_frame_into(&mut st.scratch, &input)?;
+            let frame_bytes = st.scratch.clone();
+            Self::append_single_frame_locked(
+                &mut st,
+                &self.boot_dir,
+                &self.cfg,
+                priority,
+                &frame_bytes,
+            )?;
+            st.next_event_seq = seq.saturating_add(1);
+            if priority == Priority::Critical {
+                Self::seal_priority_locked(&mut st, &self.boot_dir, &self.cfg, priority)?;
+            }
+            seq
+        };
+
+        if priority == Priority::Critical {
+            poke_notify_socket(&self.notify_sock);
+        }
+        Ok(seq)
+    }
+
+    /// Explicitly seal all non-empty active segments into immutable `.zsp.sealed` files.
+    pub fn flush(&self) -> Result<usize, SpoolError> {
+        self.check_owner_pid()?;
+        let mut st = self.writer.lock();
+        if st.closed {
+            return Err(SpoolError::Closed);
+        }
+        let sealed = Self::seal_all_locked(&mut st, &self.boot_dir, &self.cfg)?;
+        if sealed > 0 {
+            poke_notify_socket(&self.notify_sock);
+        }
+        Ok(sealed)
+    }
+
+    /// Install a lock-free, reentrancy-guarded panic hook writing best-effort to the pre-opened
+    /// `.panic.emergency` fd (P0-9: NEVER acquires Spool mutex, NEVER calls `track()` or `tracing`).
+    pub fn install_panic_hook(&self) {
+        PANIC_EMERGENCY_FD.store(self.panic_file.as_raw_fd(), Ordering::Release);
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let already_in = IN_PANIC_HOOK.with(|c| {
+                let was = c.get();
+                c.set(true);
+                was
+            });
+            if !already_in {
+                let fd = PANIC_EMERGENCY_FD.load(Ordering::Acquire);
+                if fd >= 0 {
+                    write_panic_emergency_fd(fd, info);
+                }
+                IN_PANIC_HOOK.with(|c| c.set(false));
+            }
+            prev(info);
+        }));
+    }
+
+    /// Graceful close following strict ordering (P2-3):
+    /// 1) Close RT admission -> 2) Wait/drain RT ring within timeout -> 3) Seal all active segments.
+    pub fn flush_and_close(&self, timeout: Duration) -> CloseReport {
+        let t0 = Instant::now();
+        let deadline = t0 + timeout;
+        if let Some(ref rt) = self.rt_shared {
+            rt.close_admission();
+            while rt.active_producers() > 0 && Instant::now() < deadline {
+                thread::yield_now();
+            }
+        }
+
+        // Wake flusher and request graceful stop
+        self.stop_flag.store(true, Ordering::Release);
+        {
+            let (lock, cv) = &*self.flusher_wake;
+            let mut flag = lock.lock();
+            *flag = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.flusher_join.lock().take() {
+            let _ = handle.join();
+        }
+
+        // Final RT drain & seal under commit lock
+        let mut rt_drained = 0u64;
+        if let Some(ref rt) = self.rt_shared {
+            let mut batch = Vec::new();
+            while Instant::now() < deadline {
+                batch.clear();
+                let n = rt.drain_batch(&mut batch, 256);
+                if n == 0 {
+                    break;
+                }
+                let committed = Self::commit_rt_batch(
+                    &self.writer,
+                    &self.table_registry,
+                    &self.boot_dir,
+                    &self.service_dir,
+                    &self.cfg,
+                    &batch,
+                );
+                rt.record_committed(committed as u64);
+                rt_drained += committed as u64;
+                if committed < n {
+                    rt.record_store_err((n - committed) as u64);
+                    break;
+                }
+            }
+        }
+
+        let (sealed_segments, last_event_seq) = {
+            let mut st = self.writer.lock();
+            let sealed = Self::seal_all_locked(&mut st, &self.boot_dir, &self.cfg).unwrap_or(0);
+            st.closed = true;
+            (sealed, st.next_event_seq.saturating_sub(1))
+        };
+
+        // Invalidate global panic fd if it pointed to us
+        let my_fd = self.panic_file.as_raw_fd();
+        let _ = PANIC_EMERGENCY_FD.compare_exchange(my_fd, -1, Ordering::AcqRel, Ordering::Relaxed);
+        if sealed_segments > 0 {
+            poke_notify_socket(&self.notify_sock);
+        }
+
+        let elapsed = t0.elapsed();
+        CloseReport {
+            sealed_segments,
+            rt_drained,
+            rt_remaining_approx: elapsed >= timeout,
+            last_event_seq,
+            completed_within_timeout: elapsed < timeout,
+            elapsed_ms: elapsed.as_millis() as u64,
+        }
+    }
+
+    fn refresh_service_bytes(st: &mut WriterState, service_dir: &Path) -> u64 {
+        if st.last_quota_check.elapsed() < Duration::from_millis(500) {
+            return st.cached_service_bytes;
+        }
+        let total = dir_size_bytes(service_dir);
+        st.cached_service_bytes = total;
+        st.last_quota_check = Instant::now();
+        total
+    }
+
+    fn ensure_active_segment<'a>(
+        st: &'a mut WriterState,
+        boot_dir: &Path,
+        priority: Priority,
+    ) -> Result<&'a mut ActiveSegment, SpoolError> {
+        let idx = priority.as_u8() as usize;
+        let need_open = st.active.get(idx).and_then(Option::as_ref).is_none();
+        if need_open {
+            let seg_id = st.next_seg_id;
+            st.next_seg_id = seg_id.saturating_add(1);
+            let path = boot_dir.join(format!("p{}_{seg_id:010}.zsp", priority.as_u8()));
+            let file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .custom_flags(libc::O_CLOEXEC)
+                .open(&path)?;
+            if let Some(slot) = st.active.get_mut(idx) {
+                *slot = Some(ActiveSegment {
+                    seg_id,
+                    path,
+                    file,
+                    bytes_written: 0,
+                    frame_count: 0,
+                    opened_at: Instant::now(),
+                });
+            }
+        }
+        st.active
+            .get_mut(idx)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| SpoolError::InvalidArg("invalid priority index".into()))
+    }
+
+    fn append_single_frame_locked(
+        st: &mut WriterState,
+        boot_dir: &Path,
+        cfg: &SpoolConfig,
+        priority: Priority,
+        frame_bytes: &[u8],
+    ) -> Result<(), SpoolError> {
+        let idx = priority.as_u8() as usize;
+        let must_rotate = st
+            .active
+            .get(idx)
+            .and_then(Option::as_ref)
+            .map(|s| s.bytes_written > 0 && s.bytes_written + frame_bytes.len() > cfg.segment_max_bytes)
+            .unwrap_or(false);
+        if must_rotate {
+            Self::seal_priority_locked(st, boot_dir, cfg, priority)?;
+        }
+
+        let seg = Self::ensure_active_segment(st, boot_dir, priority)?;
+        let prev_len = seg.bytes_written as u64;
+        let write_res = write_exact_single(&mut seg.file, frame_bytes);
+        if let Err(e) = write_res {
+            // Rollback only our own uncommitted partial tail; if rollback fails, freeze/seal the segment (P0-2).
+            let rollback_ok = seg.file.set_len(prev_len).is_ok()
+                && seg.file.seek(SeekFrom::Start(prev_len)).is_ok();
+            if !rollback_ok {
+                let _ = Self::seal_priority_locked(st, boot_dir, cfg, priority);
+            }
+            return Err(SpoolError::Io(e));
+        }
+
+        if cfg.durability == DurabilityMode::Durable {
+            if let Err(e) = seg.file.sync_data() {
+                let _ = Self::seal_priority_locked(st, boot_dir, cfg, priority);
+                return Err(SpoolError::Io(e));
+            }
+        }
+
+        seg.bytes_written += frame_bytes.len();
+        seg.frame_count = seg.frame_count.saturating_add(1);
+        let new_bytes_written = seg.bytes_written;
+        st.cached_service_bytes = st.cached_service_bytes.saturating_add(frame_bytes.len() as u64);
+
+        if new_bytes_written >= cfg.segment_max_bytes {
+            Self::seal_priority_locked(st, boot_dir, cfg, priority)?;
+        }
+        Ok(())
+    }
+
+    fn seal_priority_locked(
+        st: &mut WriterState,
+        boot_dir: &Path,
+        cfg: &SpoolConfig,
+        priority: Priority,
+    ) -> Result<bool, SpoolError> {
+        let idx = priority.as_u8() as usize;
+        let Some(seg) = st.active.get_mut(idx).and_then(Option::take) else {
+            return Ok(false);
+        };
+        if seg.bytes_written == 0 {
+            drop(seg.file);
+            let _ = fs::remove_file(&seg.path);
+            return Ok(false);
+        }
+        if cfg.durability == DurabilityMode::Durable {
+            seg.file.sync_all()?;
+        }
+        let sealed_path = boot_dir.join(format!(
+            "p{}_{:010}.zsp.sealed",
+            priority.as_u8(),
+            seg.seg_id
+        ));
+        drop(seg.file);
+        fs::rename(&seg.path, &sealed_path)?;
+        if cfg.durability == DurabilityMode::Durable {
+            sync_dir(boot_dir)?;
+        }
+        Ok(true)
+    }
+
+    fn seal_all_locked(
+        st: &mut WriterState,
+        boot_dir: &Path,
+        cfg: &SpoolConfig,
+    ) -> Result<usize, SpoolError> {
+        let mut count = 0usize;
+        for p in [
+            Priority::Critical,
+            Priority::Urgent,
+            Priority::Normal,
+            Priority::BestEffort,
+        ] {
+            if Self::seal_priority_locked(st, boot_dir, cfg, p)? {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Commit a drained Realtime batch strictly by complete-frame prefix (P0-2).
+    /// Returns exact number of frames durably written and assigned monotonic `event_seq`.
+    fn commit_rt_batch(
+        writer: &Arc<Mutex<WriterState>>,
+        table_registry: &Arc<Mutex<HashMap<u32, String>>>,
+        boot_dir: &Path,
+        service_dir: &Path,
+        cfg: &SpoolConfig,
+        events: &[DrainedRealtimeEvent],
+    ) -> usize {
+        if events.is_empty() {
+            return 0;
+        }
+        let table_names: HashMap<u32, String> = table_registry.lock().clone();
+        let mut st = writer.lock();
+        if st.closed {
+            return 0;
+        }
+        let used = Self::refresh_service_bytes(&mut st, service_dir);
+        if used >= cfg.max_service_disk_bytes {
+            return 0;
+        }
+
+        let mut committed = 0usize;
+        for ev in events {
+            let Some(table) = table_names.get(&ev.table_id) else {
+                continue;
+            };
+            let seq = st.next_event_seq;
+            let input = FrameInput {
+                priority: Priority::BestEffort,
+                flags: FLAG_REALTIME_ORIGIN,
+                event_seq: seq,
+                event_time_ms: ev.event_time_ms,
+                table,
+                user_id: &ev.user_id,
+                payload: &ev.payload,
+            };
+            st.scratch.clear();
+            if encode_frame_into(&mut st.scratch, &input).is_err() {
+                continue;
+            }
+            let frame_bytes = st.scratch.clone();
+            if Self::append_single_frame_locked(
+                &mut st,
+                boot_dir,
+                cfg,
+                Priority::BestEffort,
+                &frame_bytes,
+            )
+            .is_err()
+            {
+                break;
+            }
+            st.next_event_seq = seq.saturating_add(1);
+            committed += 1;
+        }
+        committed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_flusher_thread(
+        cfg: &SpoolConfig,
+        boot_dir: PathBuf,
+        service_dir: PathBuf,
+        control_dir: PathBuf,
+        notify_sock: PathBuf,
+        writer: Arc<Mutex<WriterState>>,
+        table_registry: Arc<Mutex<HashMap<u32, String>>>,
+        rt_shared: Option<Arc<RealtimeRingShared>>,
+        stop_flag: Arc<AtomicBool>,
+        wake: Arc<(Mutex<bool>, Condvar)>,
+    ) -> Result<JoinHandle<()>, SpoolError> {
+        let cfg_clone = cfg.clone();
+        thread::Builder::new()
+            .name("zt-spool-flush".into())
+            .spawn(move || {
+                // Lower thread scheduling priority on Unix so background sealing never steals RTC cores.
+                // SAFETY: `setpriority` on current thread/process is safe.
+                unsafe {
+                    let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                }
+                let mut rt_buf: Vec<DrainedRealtimeEvent> = Vec::with_capacity(256);
+                let mut last_daemon_probe = Instant::now();
+                let mut last_drop_summary = Instant::now();
+                let mut last_drop_total = 0u64;
+
+                let tick_ms = if rt_shared.is_some() {
+                    cfg_clone.realtime.drain_interval_ms.clamp(5, 100)
+                } else {
+                    cfg_clone.seal_interval_ms.min(200)
+                };
+
+                while !stop_flag.load(Ordering::Acquire) {
+                    if let Some(ref rt) = rt_shared {
+                        rt_buf.clear();
+                        let n = rt.drain_batch(&mut rt_buf, cfg_clone.realtime.drain_batch_size);
+                        if n > 0 {
+                            let committed = Self::commit_rt_batch(
+                                &writer,
+                                &table_registry,
+                                &boot_dir,
+                                &service_dir,
+                                &cfg_clone,
+                                &rt_buf,
+                            );
+                            rt.record_committed(committed as u64);
+                            if committed < n {
+                                rt.record_store_err((n - committed) as u64);
+                            }
+                        }
+
+                        if cfg_clone.realtime.drop_summary_interval_ms > 0
+                            && last_drop_summary.elapsed()
+                                >= Duration::from_millis(cfg_clone.realtime.drop_summary_interval_ms)
+                        {
+                            last_drop_summary = Instant::now();
+                            let stats = rt.stats();
+                            let cur_drops = stats.dropped_ring_full
+                                + stats.dropped_oversize
+                                + stats.dropped_contended
+                                + stats.dropped_store_err;
+                            if cur_drops > last_drop_total {
+                                let delta = cur_drops - last_drop_total;
+                                last_drop_total = cur_drops;
+                                let summary = format!(
+                                    "{{\"delta_dropped\":{delta},\"ring_full\":{},\"oversize\":{},\"contended\":{},\"store_err\":{}}}",
+                                    stats.dropped_ring_full,
+                                    stats.dropped_oversize,
+                                    stats.dropped_contended,
+                                    stats.dropped_store_err
+                                );
+                                let mut st = writer.lock();
+                                if !st.closed {
+                                    let seq = st.next_event_seq;
+                                    let input = FrameInput {
+                                        priority: Priority::Normal,
+                                        flags: 0,
+                                        event_seq: seq,
+                                        event_time_ms: now_utc_ms(),
+                                        table: "_zt_realtime_drop_summary",
+                                        user_id: "",
+                                        payload: summary.as_bytes(),
+                                    };
+                                    st.scratch.clear();
+                                    if encode_frame_into(&mut st.scratch, &input).is_ok() {
+                                        let bytes = st.scratch.clone();
+                                        if Self::append_single_frame_locked(
+                                            &mut st,
+                                            &boot_dir,
+                                            &cfg_clone,
+                                            Priority::Normal,
+                                            &bytes,
+                                        )
+                                        .is_ok()
+                                        {
+                                            st.next_event_seq = seq.saturating_add(1);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Time-based sealing so daemon consumes immutable `.zsp.sealed` promptly.
+                    let mut sealed_any = false;
+                    {
+                        let mut st = writer.lock();
+                        if !st.closed {
+                            let max_age = Duration::from_millis(cfg_clone.seal_interval_ms);
+                            for p in [
+                                Priority::Critical,
+                                Priority::Urgent,
+                                Priority::Normal,
+                                Priority::BestEffort,
+                            ] {
+                                let idx = p.as_u8() as usize;
+                                let due = st
+                                    .active
+                                    .get(idx)
+                                    .and_then(Option::as_ref)
+                                    .map(|s| s.bytes_written > 0 && s.opened_at.elapsed() >= max_age)
+                                    .unwrap_or(false);
+                                if due
+                                    && Self::seal_priority_locked(&mut st, &boot_dir, &cfg_clone, p)
+                                        .unwrap_or(false)
+                                {
+                                    sealed_any = true;
+                                }
+                            }
+                        }
+                    }
+                    if sealed_any {
+                        poke_notify_socket(&notify_sock);
+                    }
+
+                    // 15s lightweight Auto-Spawn liveness check when enabled (P1-3).
+                    if cfg_clone.auto_spawn_daemon
+                        && last_daemon_probe.elapsed() >= Duration::from_secs(15)
+                    {
+                        last_daemon_probe = Instant::now();
+                        let _ = ensure_daemon_spawned(
+                            &control_dir,
+                            &cfg_clone.launcher_bin_path,
+                            &cfg_clone.daemon_bin_path,
+                            &cfg_clone.root_dir,
+                            cfg_clone.daemon_config_path.as_deref(),
+                            cfg_clone.auto_exit_idle_secs,
+                        );
+                    }
+
+                    let (lock, cv) = &*wake;
+                    let mut guard = lock.lock();
+                    if !*guard && !stop_flag.load(Ordering::Acquire) {
+                        cv.wait_for(&mut guard, Duration::from_millis(tick_ms));
+                    }
+                    *guard = false;
+                }
+            })
+            .map_err(SpoolError::Io)
+    }
+}
+
+impl Drop for ZeroTrackSpool {
+    fn drop(&mut self) {
+        if std::process::id() == self.owner_pid {
+            let _ = self.flush_and_close(Duration::from_secs(2));
+        }
+    }
+}
+
+/// Write a full frame handling EINTR cleanly; returns Err on short write (0 bytes) or I/O error.
+fn write_exact_single(file: &mut File, mut buf: &[u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        match file.write(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short write to .zsp segment",
+                ));
+            }
+            Ok(n) => {
+                buf = buf
+                    .get(n..)
+                    .ok_or_else(|| io::Error::other("write slice out of range"))?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut sum = 0u64;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Ok(md) = entry.metadata() {
+            if md.is_dir() {
+                sum = sum.saturating_add(dir_size_bytes(&p));
+            } else {
+                sum = sum.saturating_add(md.len());
+            }
+        }
+    }
+    sum
+}
+
+/// Lock-free, bounded stack-buffer writer for Panic Hook (P0-9).
+fn write_panic_emergency_fd(fd: i32, info: &dyn std::fmt::Display) {
+    struct StackBuf {
+        buf: [u8; 2048],
+        len: usize,
+    }
+    impl std::fmt::Write for StackBuf {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            for b in s.bytes() {
+                if self.len >= self.buf.len() - 2 {
+                    break;
+                }
+                // Escape JSON control/quote chars on the fly with zero heap allocation
+                if b == b'"' || b == b'\\' {
+                    if self.len + 2 >= self.buf.len() - 2 {
+                        break;
+                    }
+                    if let Some(slot) = self.buf.get_mut(self.len) {
+                        *slot = b'\\';
+                    }
+                    self.len += 1;
+                    if let Some(slot) = self.buf.get_mut(self.len) {
+                        *slot = b;
+                    }
+                    self.len += 1;
+                } else if b == b'\n' || b == b'\r' {
+                    if let Some(slot) = self.buf.get_mut(self.len) {
+                        *slot = b' ';
+                    }
+                    self.len += 1;
+                } else if b >= 0x20 {
+                    if let Some(slot) = self.buf.get_mut(self.len) {
+                        *slot = b;
+                    }
+                    self.len += 1;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let ts = now_utc_ms();
+    let pid = std::process::id();
+    let mut sb = StackBuf {
+        buf: [0u8; 2048],
+        len: 0,
+    };
+    let _ = std::fmt::Write::write_fmt(&mut sb, format_args!("{{\"ts\":{ts},\"pid\":{pid},\"panic\":\""));
+    // Fix unescaped JSON prefix: write raw header directly into stack buffer without heap alloc
+    sb.len = 0;
+    let mut raw_header = [0u8; 96];
+    struct RawBuf<'a>(&'a mut [u8], usize);
+    impl std::fmt::Write for RawBuf<'_> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            for b in s.bytes() {
+                if let Some(slot) = self.0.get_mut(self.1) {
+                    *slot = b;
+                    self.1 += 1;
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut hdr = RawBuf(&mut raw_header, 0);
+    let _ = std::fmt::Write::write_fmt(&mut hdr, format_args!("{{\"ts\":{ts},\"pid\":{pid},\"panic\":\""));
+    let hdr_len = hdr.1;
+    if let (Some(dst), Some(src)) = (sb.buf.get_mut(0..hdr_len), raw_header.get(0..hdr_len)) {
+        dst.copy_from_slice(src);
+        sb.len = hdr_len;
+    }
+    let _ = std::fmt::Write::write_fmt(&mut sb, format_args!("{info}"));
+    let suffix = b"\"}\n";
+    if let Some(dst) = sb.buf.get_mut(sb.len..sb.len + suffix.len()) {
+        dst.copy_from_slice(suffix);
+        sb.len += suffix.len();
+    }
+
+    // SAFETY: Direct POSIX write to pre-opened append-only fd; zero locks, zero malloc.
+    unsafe {
+        let _ = libc::write(fd, sb.buf.as_ptr().cast::<libc::c_void>(), sb.len);
+    }
+}
