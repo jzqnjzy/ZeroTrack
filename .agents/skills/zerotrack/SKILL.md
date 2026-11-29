@@ -312,3 +312,4 @@ LIMIT 20;
 - Realtime Wait-Free 通道设计：`docs/REALTIME_WAITFREE_CHANNEL_DESIGN.md`
 - 服务端微批、去重与健康视图设计：`docs/SERVER_INGEST_ARCHITECTURE.md`
 - 多节点 Rust 后端埋点与日志集中上报架构：`docs/BACKEND_TELEMETRY_ARCHITECTURE.md`（配套 DDL：`migrations/clickhouse/004_backend_telemetry.sql`）
+- 服务端终极工业架构（极薄 `zt-spool-sdk` + 每机 `zt-daemon`）：`docs/ZT_DAEMON_ARCHITECTURE.md`
