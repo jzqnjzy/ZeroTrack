@@ -23,7 +23,7 @@ const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
 const MAX_L1_CACHE_ENTRIES: usize = 65_536;
 
 type DedupKey = (String, [u8; 16], [u8; 32]); // (app_id, install_id, batch_digest)
-type SingleflightEntry = (u64, broadcast::Sender<Result<(), String>>);
+type SingleflightEntry = (u64, broadcast::Sender<Result<i64, String>>);
 
 #[derive(Debug, Clone)]
 pub struct IngestServerConfig {
@@ -68,12 +68,11 @@ pub struct IngestState {
     cfg: IngestServerConfig,
     memory_sink: Arc<MemorySink>,
     ch_sink: Option<Arc<ClickHouseHttpSink>>,
-    table_names: RwLock<HashMap<(String, u32), String>>,
-    /// Maps committed `(app_id, install_id, batch_digest)` -> highest durably persisted `snapshot_rev`.
-    /// An identical retry with `incoming_rev <= committed_rev` hits O(1) L1 ACK; a re-leased retry
-    /// carrying a strictly higher `snapshot_rev` (e.g., tail-snapshot convergence after ACK loss)
-    /// bypasses L1 and commits through the idempotent sink so `zt_user_upload_status` converges!
-    l1_done: Mutex<HashMap<DedupKey, u64>>,
+    /// Maps committed `(app_id, install_id, batch_digest)` -> `(highest_committed_snapshot_rev, committed_server_ts)`.
+    /// An identical retry with `incoming_rev <= committed_rev` hits O(1) L1 ACK returning the original
+    /// `committed_server_ts`; a re-leased retry carrying a strictly higher `snapshot_rev` bypasses L1
+    /// and commits through the idempotent sink so `zt_user_upload_status` converges!
+    l1_done: Mutex<HashMap<DedupKey, (u64, i64)>>,
     in_flight: Mutex<HashMap<DedupKey, SingleflightEntry>>,
     signed_configs: RwLock<HashMap<String, SignedConfigEnvelope>>,
     batch_tx: mpsc::Sender<PendingCommit>,
@@ -126,7 +125,6 @@ impl IngestState {
             cfg,
             memory_sink,
             ch_sink,
-            table_names: RwLock::new(HashMap::new()),
             l1_done: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
             signed_configs: RwLock::new(HashMap::new()),
@@ -280,14 +278,14 @@ async fn handle_ingest(State(state): State<Arc<IngestState>>, body: Bytes) -> Re
     // - If a re-leased retry carries a strictly higher snapshot_rev (e.g. A/B/A tail convergence),
     //   wait for any active leader with a lower rev to finish, then commit the newer snapshot_rev!
     loop {
-        if let Some(&committed_rev) = state.l1_done.lock().get(&dedup_key) {
+        if let Some(&(committed_rev, committed_ts)) = state.l1_done.lock().get(&dedup_key) {
             if incoming_rev <= committed_rev {
                 return (
                     StatusCode::OK,
                     Json(AckBody {
                         code: 0,
                         acked_batch_digest: ack_digest_hex,
-                        server_ts,
+                        server_ts: committed_ts,
                         signed_config: signed_cfg,
                     }),
                 )
@@ -308,14 +306,14 @@ async fn handle_ingest(State(state): State<Arc<IngestState>>, body: Bytes) -> Re
 
         if let Some((leader_rev, mut rx)) = existing {
             match rx.recv().await {
-                Ok(Ok(())) => {
+                Ok(Ok(committed_ts)) => {
                     if leader_rev >= incoming_rev {
                         return (
                             StatusCode::OK,
                             Json(AckBody {
                                 code: 0,
                                 acked_batch_digest: ack_digest_hex,
-                                server_ts,
+                                server_ts: committed_ts,
                                 signed_config: signed_cfg,
                             }),
                         )
@@ -336,16 +334,12 @@ async fn handle_ingest(State(state): State<Arc<IngestState>>, body: Bytes) -> Re
         break;
     }
 
-    // Build batch-scoped table_id -> table_name map from the verified envelope's table_dict
-    // (checked BEFORE the global cache so cross-install 32-bit FNV-1a collisions never mix tables).
+    // Build batch-scoped table_id -> table_name map purely from the verified envelope's table_dict
+    // (stateless across replicas so cold/warm replicas never drift on missing table_dict!).
     let mut batch_table_names: HashMap<u32, String> =
         HashMap::with_capacity(decoded.table_dict.len());
-    {
-        let mut tmap = state.table_names.write();
-        for entry in &decoded.table_dict {
-            batch_table_names.insert(entry.table_id, entry.table_name.clone());
-            tmap.insert((decoded.app_id.clone(), entry.table_id), entry.table_name.clone());
-        }
+    for entry in &decoded.table_dict {
+        batch_table_names.insert(entry.table_id, entry.table_name.clone());
     }
 
     // Decrypt & decompress every segment (enforcing MAX_BATCH_RAW_LEN anti-bomb cap)
@@ -391,7 +385,6 @@ async fn handle_ingest(State(state): State<Arc<IngestState>>, body: Bytes) -> Re
             }
         };
 
-        let tmap = state.table_names.read();
         for rec in evs {
             total_raw_bytes = total_raw_bytes.saturating_add(rec.payload.len() + 64);
             if total_raw_bytes > MAX_BATCH_RAW_LEN {
@@ -405,7 +398,6 @@ async fn handle_ingest(State(state): State<Arc<IngestState>>, body: Bytes) -> Re
             let tname = batch_table_names
                 .get(&rec.table_id)
                 .cloned()
-                .or_else(|| tmap.get(&(decoded.app_id.clone(), rec.table_id)).cloned())
                 .unwrap_or_else(|| format!("tbl_{}", rec.table_id));
             all_events.push(convert_event(
                 &decoded.app_id,
@@ -447,16 +439,18 @@ async fn handle_ingest(State(state): State<Arc<IngestState>>, body: Bytes) -> Re
 
     match reply_rx.await {
         Ok(Ok(())) => {
-            // ONLY mark L1 DONE after confirmed sink commit (tracking highest committed snapshot_rev)!
+            // ONLY mark L1 DONE after confirmed sink commit (tracking highest committed snapshot_rev & server_ts)!
             {
                 let mut l1 = state.l1_done.lock();
                 if l1.len() >= MAX_L1_CACHE_ENTRIES {
                     l1.clear();
                 }
-                let slot = l1.entry(dedup_key.clone()).or_insert(0);
-                *slot = (*slot).max(incoming_rev);
+                let entry = l1.entry(dedup_key.clone()).or_insert((0, server_ts));
+                if incoming_rev >= entry.0 {
+                    *entry = (incoming_rev, server_ts);
+                }
             }
-            finish_singleflight(&state, &dedup_key, Ok(()));
+            finish_singleflight(&state, &dedup_key, Ok(server_ts));
             (
                 StatusCode::OK,
                 Json(AckBody {
@@ -479,7 +473,7 @@ async fn handle_ingest(State(state): State<Arc<IngestState>>, body: Bytes) -> Re
     }
 }
 
-fn finish_singleflight(state: &IngestState, key: &DedupKey, res: Result<(), String>) {
+fn finish_singleflight(state: &IngestState, key: &DedupKey, res: Result<i64, String>) {
     if let Some((_rev, tx)) = state.in_flight.lock().remove(key) {
         let _ = tx.send(res);
     }

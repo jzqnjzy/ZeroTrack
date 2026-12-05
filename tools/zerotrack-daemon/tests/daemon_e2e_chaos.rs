@@ -104,6 +104,7 @@ async fn e2e_multi_boot_restarts_nonce_uniqueness_and_exact_set_reconciliation()
             primary_endpoint: Some(endpoint.clone()),
             app_keys,
             default_device_key: key.clone(),
+            enable_nonce_audit: true,
             ..Default::default()
         };
         let metrics = Arc::new(Mutex::new(DaemonMetricsSnapshot::default()));
@@ -486,7 +487,9 @@ async fn e2e_real_auto_spawn_via_posix_spawn_launcher_and_daemon() {
 
     let tmp = TempDir::new().expect("tmp");
     let app_id = "zerotrack-autospawn-e2e";
-    let key = vec![0x42u8; 32]; // matches daemon default key in zero-config mode
+    let key = vec![0x42u8; 32];
+    // Daemon fails closed without an explicit key (Issue #12 fix); pass explicit test key via env.
+    std::env::set_var("ZEROTRACK_DEVICE_KEY_HEX", "42".repeat(32));
     let (endpoint, ingest_state) = start_test_ingest(app_id, key).await;
 
     // Business service starts with auto_spawn_daemon = true (NO manual daemon startup!)

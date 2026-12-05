@@ -22,10 +22,14 @@ use zerotrack_spool::{
 };
 
 use crate::control::DaemonMetricsSnapshot;
-use crate::manifest::{BootManifest, PendingZtsRecord, NONCE_RESERVE_BLOCK};
+use crate::manifest::{build_seq_ranges, BootManifest, PendingZtsRecord, NONCE_RESERVE_BLOCK};
 
 const TARGET_CHUNK_RAW_BYTES: usize = 64 * 1024;
 const MAX_ENVELOPE_RAW_SLICE: usize = 800 * 1024; // strictly below MAX_SEGMENT_RAW_LEN (1 MiB)
+const DEFAULT_MAX_ENVELOPE_SEGMENTS: usize = 64;
+const DEFAULT_MAX_ENVELOPE_BYTES: usize = 256 * 1024;
+const DEFAULT_PRIMARY_FAILBACK_BATCHES: u32 = 3;
+const DEFAULT_PRIMARY_FAILBACK_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonConfig {
@@ -36,7 +40,8 @@ pub struct DaemonConfig {
     /// Key table mapping `(app_id, key_id)` -> 32-byte key.
     #[serde(skip)]
     pub app_keys: HashMap<(String, u16), Vec<u8>>,
-    /// Default fallback 32-byte key when a service uses zero-config mode.
+    /// Optional single-key fallback when `app_keys` is empty (explicit dev/single-app mode only).
+    /// Empty by default so unknown `(app_id, key_id)` fails closed instead of using a test key!
     #[serde(skip)]
     pub default_device_key: Vec<u8>,
     pub max_service_disk_bytes: u64,
@@ -44,6 +49,23 @@ pub struct DaemonConfig {
     pub auto_exit_idle_secs: u64,
     pub tick_interval_ms: u64,
     pub metrics_bind: Option<String>,
+    /// Enable in-memory `nonce_audit` trail (for tests/diagnostics only; disabled in production to prevent unbounded memory growth).
+    #[serde(default)]
+    pub enable_nonce_audit: bool,
+    /// Probe primary endpoint again after this many consecutive successful fallback batches (0 = time-only).
+    #[serde(default = "default_primary_failback_batches")]
+    pub primary_failback_batches: u32,
+    /// Probe primary endpoint again after this many seconds on a fallback endpoint.
+    #[serde(default = "default_primary_failback_secs")]
+    pub primary_failback_secs: u64,
+}
+
+fn default_primary_failback_batches() -> u32 {
+    DEFAULT_PRIMARY_FAILBACK_BATCHES
+}
+
+fn default_primary_failback_secs() -> u64 {
+    DEFAULT_PRIMARY_FAILBACK_SECS
 }
 
 impl Default for DaemonConfig {
@@ -54,12 +76,15 @@ impl Default for DaemonConfig {
             primary_endpoint: None,
             fallback_endpoints: Vec::new(),
             app_keys: HashMap::new(),
-            default_device_key: vec![0x42u8; 32],
+            default_device_key: Vec::new(),
             max_service_disk_bytes: 2 * 1024 * 1024 * 1024,
             host_max_disk_bytes: 8 * 1024 * 1024 * 1024,
             auto_exit_idle_secs: 600,
             tick_interval_ms: 100,
             metrics_bind: None,
+            enable_nonce_audit: false,
+            primary_failback_batches: DEFAULT_PRIMARY_FAILBACK_BATCHES,
+            primary_failback_secs: DEFAULT_PRIMARY_FAILBACK_SECS,
         }
     }
 }
@@ -72,6 +97,10 @@ struct LiveBootRuntime {
     /// so every daemon restart burns unused remainder and NEVER reuses `(K, nonce)` (P0-5)!
     nonce_cursor: u64,
     endpoint_idx: usize,
+    failover_since: Option<Instant>,
+    fallback_success_streak: u32,
+    max_envelope_segments: usize,
+    max_envelope_bytes: usize,
     backoff_until: Option<Instant>,
     backoff_ms: u64,
 }
@@ -171,49 +200,45 @@ impl DaemonEngine {
         let mut reaped_keys: Vec<String> = Vec::new();
 
         for bkey in boot_keys {
-            // P0-1: Probe `writer.lock` and HOLD the exclusive lock continuously if acquired!
-            let orphan_lock = self.try_acquire_orphan_lock(&bkey);
-            let is_orphan = orphan_lock.is_some();
-
-            // 1. Ingest immutable `.zsp.sealed` segments (always safe for live & orphan boots)
-            if self.ingest_sealed_zsp_for_boot(&bkey)? {
-                did_work = true;
+            // If an operator removed a broken/empty boot_dir externally and it has no pending .zts, prune it cleanly.
+            if self
+                .boots
+                .get(&bkey)
+                .is_some_and(|rt| !rt.boot_dir.exists() && rt.manifest.pending_zts.is_empty())
+            {
+                reaped_keys.push(bkey);
+                continue;
             }
-
-            // 2. If writer is confirmed dead (we hold `writer.lock` EX), ingest remaining active
-            //    `.zsp` tails (truncated-tail tolerant) and `.panic.emergency`!
-            if is_orphan && self.ingest_orphan_tails_for_boot(&bkey)? {
-                did_work = true;
-            }
-
-            // 3. Single-authority quota eviction (P0-8: daemon ONLY deletes unleased sealed `.zts`)
-            if self.enforce_quota_for_boot(&bkey)? {
-                did_work = true;
-            }
-
-            // 4. Single-in-flight-per-boot ordered upload (P0-3 / P0-4 / P0-6)
-            if self.upload_next_for_boot(&bkey).await? {
-                did_work = true;
-            }
-
-            // 5. Orphan final reaping ONLY when 100% drained & acked, STILL holding `writer.lock` EX!
-            if let Some(held_lock) = orphan_lock {
-                let ready_to_reap = self.boots.get(&bkey).is_some_and(|rt| {
-                    rt.manifest.pending_zts.is_empty()
-                        && !rt.manifest.needs_terminal_status_sync
-                        && rt.manifest.active_zsp_ingested
-                        && rt.manifest.panic_imported
-                });
-                if ready_to_reap {
-                    self.reap_orphan_boot(&bkey, held_lock)?;
-                    reaped_keys.push(bkey);
-                    did_work = true;
+            match self.tick_single_boot(&bkey).await {
+                Ok((worked, reaped)) => {
+                    if worked {
+                        did_work = true;
+                    }
+                    if reaped {
+                        reaped_keys.push(bkey);
+                    }
+                }
+                Err(e) => {
+                    // Isolate single-boot errors (e.g. unknown key_id PermissionDenied or single-boot IO)
+                    // so one misconfigured or broken boot NEVER starves healthy boots on the same host!
+                    if let Some(rt) = self.boots.get_mut(&bkey) {
+                        rt.backoff_until =
+                            Some(Instant::now() + Duration::from_millis(rt.backoff_ms));
+                        rt.backoff_ms = (rt.backoff_ms * 2).min(30_000);
+                    }
+                    self.metrics.lock().boot_errors += 1;
+                    let _ = e;
                 }
             }
         }
 
         for k in reaped_keys {
             self.boots.remove(&k);
+        }
+
+        // Enforce host-wide disk quota across ALL active boots combined (Issue #11a).
+        if self.enforce_host_quota()? {
+            did_work = true;
         }
 
         // Update live metrics
@@ -231,6 +256,68 @@ impl DaemonEngine {
             self.last_activity = Instant::now();
         }
         Ok(did_work)
+    }
+
+    async fn tick_single_boot(&mut self, bkey: &str) -> io::Result<(bool, bool)> {
+        let mut did_work = false;
+        // Skip boot while in error/retry backoff when no sealed work is pending (or during fatal key error backoff)
+        if self
+            .boots
+            .get(bkey)
+            .is_some_and(|rt| rt.backoff_until.is_some_and(|t| Instant::now() < t))
+        {
+            // Still allow sealing new .zsp if key is valid, only skip upload; wait — if backoff was triggered
+            // by a seal error (like PermissionDenied), ingest_sealed_zsp will also skip until backoff expires.
+            let has_pending = self
+                .boots
+                .get(bkey)
+                .is_some_and(|rt| !rt.manifest.pending_zts.is_empty());
+            if !has_pending {
+                return Ok((false, false));
+            }
+        }
+
+        // P0-1: Probe `writer.lock` and HOLD the exclusive lock continuously if acquired!
+        let orphan_lock = self.try_acquire_orphan_lock(bkey);
+        let is_orphan = orphan_lock.is_some();
+
+        // 1. Ingest immutable `.zsp.sealed` segments (always safe for live & orphan boots)
+        if self.ingest_sealed_zsp_for_boot(bkey)? {
+            did_work = true;
+        }
+
+        // 2. If writer is confirmed dead (we hold `writer.lock` EX), ingest remaining active
+        //    `.zsp` tails (truncated-tail tolerant) and `.panic.emergency`!
+        if is_orphan && self.ingest_orphan_tails_for_boot(bkey)? {
+            did_work = true;
+        }
+
+        // 3. Single-authority quota eviction (P0-8: daemon ONLY deletes unleased sealed `.zts`)
+        if self.enforce_quota_for_boot(bkey)? {
+            did_work = true;
+        }
+
+        // 4. Single-in-flight-per-boot ordered upload (P0-3 / P0-4 / P0-6)
+        if self.upload_next_for_boot(bkey).await? {
+            did_work = true;
+        }
+
+        // 5. Orphan final reaping ONLY when 100% drained & acked, STILL holding `writer.lock` EX!
+        let mut reaped = false;
+        if let Some(held_lock) = orphan_lock {
+            let ready_to_reap = self.boots.get(bkey).is_some_and(|rt| {
+                rt.manifest.pending_zts.is_empty()
+                    && !rt.manifest.needs_terminal_status_sync
+                    && rt.manifest.active_zsp_ingested
+                    && rt.manifest.panic_imported
+            });
+            if ready_to_reap {
+                self.reap_orphan_boot(bkey, held_lock)?;
+                reaped = true;
+                did_work = true;
+            }
+        }
+        Ok((did_work, reaped))
     }
 
     fn discover_published_boots(&mut self) -> io::Result<()> {
@@ -297,6 +384,10 @@ impl DaemonEngine {
                         manifest,
                         nonce_cursor,
                         endpoint_idx: 0,
+                        failover_since: None,
+                        fallback_success_streak: 0,
+                        max_envelope_segments: DEFAULT_MAX_ENVELOPE_SEGMENTS,
+                        max_envelope_bytes: DEFAULT_MAX_ENVELOPE_BYTES,
                         backoff_until: None,
                         backoff_ms: 200,
                     },
@@ -323,12 +414,24 @@ impl DaemonEngine {
         }
     }
 
-    fn resolve_device_key(&self, app_id: &str, key_id: u16) -> Vec<u8> {
-        self.cfg
-            .app_keys
-            .get(&(app_id.to_string(), key_id))
-            .cloned()
-            .unwrap_or_else(|| self.cfg.default_device_key.clone())
+    fn resolve_device_key(&self, app_id: &str, key_id: u16) -> io::Result<Vec<u8>> {
+        if let Some(k) = self.cfg.app_keys.get(&(app_id.to_string(), key_id)) {
+            if k.len() == 32 {
+                return Ok(k.clone());
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid key length {} for ({app_id}, {key_id})", k.len()),
+            ));
+        }
+        // Fail-closed: only allow `default_device_key` when `app_keys` is explicitly empty AND a 32-byte key was configured.
+        if self.cfg.app_keys.is_empty() && self.cfg.default_device_key.len() == 32 {
+            return Ok(self.cfg.default_device_key.clone());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("unknown key_id={key_id} for app_id={app_id}"),
+        ))
     }
 
     fn resolve_endpoints(&self, manifest: &BootManifest) -> Vec<String> {
@@ -378,17 +481,38 @@ impl DaemonEngine {
                 Ok(parsed) => {
                     self.seal_frames_into_zts(boot_key, &name, &parsed.frames)?;
                     // Only unlink source `.zsp.sealed` AFTER immutable `.zts` + manifest fsynced!
-                    let _ = fs::remove_file(&path);
-                    let _ = sync_dir(&boot_dir);
+                    let unlinked = match fs::remove_file(&path) {
+                        Ok(()) => true,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                        Err(_) => false,
+                    };
+                    if unlinked {
+                        let _ = sync_dir(&boot_dir);
+                        if let Some(rt) = self.boots.get_mut(boot_key) {
+                            let before = rt.manifest.processed_zsp.len();
+                            rt.manifest
+                                .processed_zsp
+                                .retain(|p| p != &name && boot_dir.join(p).exists());
+                            if rt.manifest.processed_zsp.len() != before {
+                                rt.manifest.save_atomic(&rt.manifest_path)?;
+                            }
+                        }
+                    }
                     any = true;
                 }
                 Err(_) => {
                     let q_dst = self
                         .quarantine_dir
                         .join(format!("{boot_key}__{name}"));
-                    let _ = fs::rename(&path, &q_dst);
+                    let moved = fs::rename(&path, &q_dst).is_ok();
                     if let Some(rt) = self.boots.get_mut(boot_key) {
-                        rt.manifest.processed_zsp.push(name);
+                        if !moved {
+                            rt.manifest.processed_zsp.push(name);
+                        } else {
+                            rt.manifest
+                                .processed_zsp
+                                .retain(|p| p != &name && boot_dir.join(p).exists());
+                        }
                         rt.manifest.save_atomic(&rt.manifest_path)?;
                     }
                     self.metrics.lock().quarantined_segments += 1;
@@ -452,33 +576,47 @@ impl DaemonEngine {
         if !panic_done {
             let panic_path = boot_dir.join(".panic.emergency");
             if panic_path.exists() {
-                if let Ok(content) = fs::read_to_string(&panic_path) {
-                    let lines: Vec<&str> =
-                        content.lines().filter(|l| !l.trim().is_empty()).collect();
-                    if !lines.is_empty() {
-                        let mut next_seq = self
-                            .boots
-                            .get(boot_key)
-                            .map(|rt| rt.manifest.max_seq_seen.saturating_add(1))
-                            .unwrap_or(1);
-                        let mut frames = Vec::with_capacity(lines.len());
-                        for line in lines {
-                            frames.push(DecodedFrame {
-                                priority: SpoolPriority::Critical,
-                                flags: zerotrack_spool::FLAG_PANIC_FRAME,
-                                event_seq: next_seq,
-                                event_time_ms: now_utc_ms(),
-                                table: "_zt_panic_emergency".to_string(),
-                                user_id: String::new(),
-                                payload: line.as_bytes().to_vec(),
-                            });
-                            next_seq = next_seq.saturating_add(1);
+                if let Ok(raw) = fs::read(&panic_path) {
+                    let mut next_seq = self
+                        .boots
+                        .get(boot_key)
+                        .map(|rt| rt.manifest.max_seq_seen.saturating_add(1))
+                        .unwrap_or(1);
+                    let mut frames = Vec::new();
+                    for raw_line in raw.split(|&b| b == b'\n') {
+                        let trimmed = trim_ascii_bytes(raw_line);
+                        if trimmed.is_empty() {
+                            continue;
                         }
+                        // Recover line-by-line (never discard valid lines because another line had truncated UTF-8)
+                        // and preserve the original panic `ts` field when present!
+                        let line_str = String::from_utf8_lossy(trimmed).into_owned();
+                        let event_time_ms = serde_json::from_str::<Value>(&line_str)
+                            .ok()
+                            .and_then(|v| v.get("ts").and_then(Value::as_i64))
+                            .unwrap_or_else(now_utc_ms);
+                        frames.push(DecodedFrame {
+                            priority: SpoolPriority::Critical,
+                            flags: zerotrack_spool::FLAG_PANIC_FRAME,
+                            event_seq: next_seq,
+                            event_time_ms,
+                            table: "_zt_panic_emergency".to_string(),
+                            user_id: String::new(),
+                            payload: line_str.into_bytes(),
+                        });
+                        next_seq = next_seq.saturating_add(1);
+                    }
+                    if !frames.is_empty() {
                         self.seal_frames_into_zts(boot_key, ".panic.emergency", &frames)?;
                         any = true;
                     }
                 }
                 let _ = fs::remove_file(&panic_path);
+                if let Some(rt) = self.boots.get_mut(boot_key) {
+                    rt.manifest
+                        .processed_zsp
+                        .retain(|p| p != ".panic.emergency" && boot_dir.join(p).exists());
+                }
             }
             if let Some(rt) = self.boots.get_mut(boot_key) {
                 rt.manifest.panic_imported = true;
@@ -523,7 +661,7 @@ impl DaemonEngine {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad boot_id"))?;
             (rt.manifest.app_id.clone(), inst, boot, rt.manifest.key_id)
         };
-        let device_key = self.resolve_device_key(&app_id, key_id);
+        let device_key = self.resolve_device_key(&app_id, key_id)?;
         let epoch_keys = derive_epoch_keys(
             &device_key,
             &app_id,
@@ -567,28 +705,6 @@ impl DaemonEngine {
                     .ok_or_else(|| io::Error::other("bucket slice bounds"))?;
                 slice_start = slice_end;
 
-                // Estimate max chunks needed & reserve persisted nonce upper bound BEFORE encrypting! (P0-5)
-                let est_chunks = ((raw_acc / TARGET_CHUNK_RAW_BYTES) + 2) as u64;
-                let (seg_id, mut ctr) = {
-                    let rt = self
-                        .boots
-                        .get_mut(boot_key)
-                        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "boot vanished"))?;
-                    if rt.nonce_cursor.saturating_add(est_chunks) > rt.manifest.nonce_reserved_hi {
-                        let add = est_chunks.max(NONCE_RESERVE_BLOCK);
-                        rt.manifest.nonce_reserved_hi = rt
-                            .manifest
-                            .nonce_reserved_hi
-                            .checked_add(add)
-                            .ok_or_else(|| io::Error::other("nonce counter exhausted"))?;
-                        // CRITICAL: fsync reservation to disk BEFORE encrypting a single byte!
-                        rt.manifest.save_atomic(&rt.manifest_path)?;
-                    }
-                    let id = rt.manifest.next_zts_seg_id;
-                    rt.manifest.next_zts_seg_id = id.saturating_add(1);
-                    (id, rt.nonce_cursor)
-                };
-
                 let mut table_map: HashMap<u32, String> = HashMap::new();
                 let mut events = Vec::with_capacity(sub.len());
                 let mut min_seq = u64::MAX;
@@ -612,6 +728,31 @@ impl DaemonEngine {
                     });
                 }
 
+                // Compute EXACT chunk count matching `zerotrack_proto::seal_segment` partition logic
+                // BEFORE reserving persisted nonce upper bound (prevents AEAD nonce reuse on restart!).
+                let needed_chunks =
+                    count_exact_chunks(&events, TARGET_CHUNK_RAW_BYTES).max(1) as u64;
+                let (seg_id, mut ctr, reserved_hi) = {
+                    let rt = self
+                        .boots
+                        .get_mut(boot_key)
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "boot vanished"))?;
+                    if rt.nonce_cursor.saturating_add(needed_chunks) > rt.manifest.nonce_reserved_hi
+                    {
+                        let add = needed_chunks.max(NONCE_RESERVE_BLOCK);
+                        rt.manifest.nonce_reserved_hi = rt
+                            .manifest
+                            .nonce_reserved_hi
+                            .checked_add(add)
+                            .ok_or_else(|| io::Error::other("nonce counter exhausted"))?;
+                        // CRITICAL: fsync reservation to disk BEFORE encrypting a single byte!
+                        rt.manifest.save_atomic(&rt.manifest_path)?;
+                    }
+                    let id = rt.manifest.next_zts_seg_id;
+                    rt.manifest.next_zts_seg_id = id.saturating_add(1);
+                    (id, rt.nonce_cursor, rt.manifest.nonce_reserved_hi)
+                };
+
                 let start_ctr = ctr;
                 let seg_bytes = seal_segment(
                     &app_id,
@@ -630,13 +771,22 @@ impl DaemonEngine {
                 )
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
-                for used_c in start_ctr..ctr {
-                    self.nonce_audit.push(NonceAuditRecord {
-                        boot_id,
-                        key_id,
-                        domain: NonceDomain::Normal as u32,
-                        counter: used_c,
-                    });
+                // Hard cryptographic safety post-condition: actual consumed counter must NEVER exceed persisted `nonce_reserved_hi`!
+                if ctr > reserved_hi {
+                    return Err(io::Error::other(format!(
+                        "nonce reservation invariant violated: consumed {ctr} > reserved_hi {reserved_hi}"
+                    )));
+                }
+
+                if self.cfg.enable_nonce_audit {
+                    for used_c in start_ctr..ctr {
+                        self.nonce_audit.push(NonceAuditRecord {
+                            boot_id,
+                            key_id,
+                            domain: NonceDomain::Normal as u32,
+                            counter: used_c,
+                        });
+                    }
                 }
                 if let Some(rt) = self.boots.get_mut(boot_key) {
                     rt.nonce_cursor = ctr;
@@ -649,6 +799,7 @@ impl DaemonEngine {
 
                 let mut table_dict: Vec<(u32, String)> = table_map.into_iter().collect();
                 table_dict.sort_by_key(|(id, _)| *id);
+                let seq_ranges = build_seq_ranges(events.iter().map(|e| e.event_seq));
 
                 new_records.push(PendingZtsRecord {
                     zts_seg_id: seg_id,
@@ -657,6 +808,7 @@ impl DaemonEngine {
                     priority: p_idx as u8,
                     min_seq,
                     max_seq,
+                    seq_ranges,
                     event_count: events.len() as u32,
                     file_size: seg_bytes.len() as u32,
                     table_dict,
@@ -713,9 +865,7 @@ impl DaemonEngine {
                     .manifest
                     .dropped_quota
                     .saturating_add(rec.event_count);
-                rt.manifest
-                    .evicted_seq_ranges
-                    .push((rec.min_seq, rec.max_seq));
+                rt.manifest.record_evicted_ranges(&rec.effective_seq_ranges());
                 evicted_events += rec.event_count as u64;
                 evicted_files.push(rec.zts_filename);
             }
@@ -737,12 +887,101 @@ impl DaemonEngine {
         Ok(true)
     }
 
+    /// Host-wide quota eviction across ALL boots combined so multiple concurrent services/boots
+    /// can never collectively exceed `host_max_disk_bytes` (Issue #11a).
+    fn enforce_host_quota(&mut self) -> io::Result<bool> {
+        let host_cap = self.cfg.host_max_disk_bytes;
+        let mut host_total: u64 = self
+            .boots
+            .values()
+            .map(|rt| rt.manifest.pending_counts_by_priority(None).1)
+            .sum();
+        if host_total <= host_cap {
+            return Ok(false);
+        }
+
+        let mut modified_boots: Vec<String> = Vec::new();
+        let mut evicted_files: Vec<String> = Vec::new();
+        let mut evicted_events = 0u64;
+
+        // Evict lowest priority first (p3 -> p2 -> p1) across all boots, protecting p0 Critical.
+        for target_prio in [3u8, 2u8, 1u8] {
+            while host_total > host_cap {
+                // Pick the boot with the largest pending bytes that still has a segment of `target_prio`.
+                let victim_key = self
+                    .boots
+                    .iter()
+                    .filter(|(_, rt)| {
+                        rt.manifest
+                            .pending_zts
+                            .iter()
+                            .any(|r| r.priority == target_prio)
+                    })
+                    .max_by_key(|(_, rt)| rt.manifest.pending_counts_by_priority(None).1)
+                    .map(|(k, _)| k.clone());
+                let Some(bkey) = victim_key else {
+                    break;
+                };
+                if let Some(rt) = self.boots.get_mut(&bkey) {
+                    if let Some(idx) = rt
+                        .manifest
+                        .pending_zts
+                        .iter()
+                        .position(|r| r.priority == target_prio)
+                    {
+                        let rec = rt.manifest.pending_zts.remove(idx);
+                        host_total = host_total.saturating_sub(rec.file_size as u64);
+                        rt.manifest.dropped_quota = rt
+                            .manifest
+                            .dropped_quota
+                            .saturating_add(rec.event_count);
+                        rt.manifest.record_evicted_ranges(&rec.effective_seq_ranges());
+                        if rt.manifest.pending_zts.is_empty() {
+                            rt.manifest.needs_terminal_status_sync = true;
+                        }
+                        evicted_events += rec.event_count as u64;
+                        evicted_files.push(rec.zts_filename);
+                        if !modified_boots.contains(&bkey) {
+                            modified_boots.push(bkey);
+                        }
+                    }
+                }
+            }
+        }
+
+        if evicted_files.is_empty() {
+            return Ok(false);
+        }
+        // Persist EVERY modified boot manifest BEFORE unlinking any evicted `.zts` file!
+        for bkey in modified_boots {
+            if let Some(rt) = self.boots.get(&bkey) {
+                rt.manifest.save_atomic(&rt.manifest_path)?;
+            }
+        }
+        for fname in evicted_files {
+            let _ = fs::remove_file(self.sealed_zts_dir.join(fname));
+        }
+        let _ = sync_dir(&self.sealed_zts_dir);
+        self.metrics.lock().events_evicted_quota += evicted_events;
+        Ok(true)
+    }
+
     /// Upload the next batch for `boot_key` (strictly single in-flight per boot -> P0-3).
     async fn upload_next_for_boot(&mut self, boot_key: &str) -> io::Result<bool> {
-        let (endpoints, ep_idx, should_wait) = match self.boots.get(boot_key) {
+        let (endpoints, ep_idx, should_wait, probing_primary) = match self.boots.get(boot_key) {
             Some(rt) => {
                 let wait = rt.backoff_until.is_some_and(|t| Instant::now() < t);
-                (self.resolve_endpoints(&rt.manifest), rt.endpoint_idx, wait)
+                let eps = self.resolve_endpoints(&rt.manifest);
+                let should_probe_primary = rt.endpoint_idx != 0
+                    && eps.len() > 1
+                    && ((self.cfg.primary_failback_batches > 0
+                        && rt.fallback_success_streak >= self.cfg.primary_failback_batches)
+                        || (self.cfg.primary_failback_secs > 0
+                            && rt.failover_since.is_some_and(|since| {
+                                since.elapsed() >= Duration::from_secs(self.cfg.primary_failback_secs)
+                            })));
+                let active_idx = if should_probe_primary { 0 } else { rt.endpoint_idx };
+                (eps, active_idx, wait, should_probe_primary)
             }
             None => return Ok(false),
         };
@@ -750,12 +989,14 @@ impl DaemonEngine {
             return Ok(false);
         }
 
-        // Select up to 64 highest-priority pending `.zts` segments (capped at 256 KiB combined)
-        // for the SAME boot into 1 single-domain BatchEnvelope (still strictly 1 in-flight per boot!).
+        // Select up to `rt.max_envelope_segments` highest-priority pending `.zts` segments
+        // (capped at `rt.max_envelope_bytes` combined) for the SAME boot into 1 single-domain BatchEnvelope.
         let selected_indices: Vec<usize> = self
             .boots
             .get(boot_key)
             .map(|rt| {
+                let max_segs = rt.max_envelope_segments.max(1);
+                let max_bytes = rt.max_envelope_bytes.max(1);
                 let mut picked = Vec::new();
                 let mut bytes_acc = 0usize;
                 for p in [0u8, 1u8, 2u8, 3u8] {
@@ -764,14 +1005,15 @@ impl DaemonEngine {
                             continue;
                         }
                         let sz = rec.file_size as usize;
-                        if !picked.is_empty() && (picked.len() >= 64 || bytes_acc + sz > 256 * 1024)
+                        if !picked.is_empty()
+                            && (picked.len() >= max_segs || bytes_acc + sz > max_bytes)
                         {
                             break;
                         }
                         picked.push(idx);
                         bytes_acc += sz;
                     }
-                    if !picked.is_empty() && bytes_acc >= 256 * 1024 {
+                    if !picked.is_empty() && (picked.len() >= max_segs || bytes_acc >= max_bytes) {
                         break;
                     }
                 }
@@ -806,12 +1048,23 @@ impl DaemonEngine {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad boot_id"))?;
             let app_id = rt.manifest.app_id.clone();
             let key_id = rt.manifest.key_id;
-            let device_key = self
-                .cfg
-                .app_keys
-                .get(&(app_id.clone(), key_id))
-                .cloned()
-                .unwrap_or_else(|| self.cfg.default_device_key.clone());
+            let device_key = if let Some(k) = self.cfg.app_keys.get(&(app_id.clone(), key_id)) {
+                if k.len() == 32 {
+                    k.clone()
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid key length {} for ({app_id}, {key_id})", k.len()),
+                    ));
+                }
+            } else if self.cfg.app_keys.is_empty() && self.cfg.default_device_key.len() == 32 {
+                self.cfg.default_device_key.clone()
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("unknown key_id={key_id} for app_id={app_id}"),
+                ));
+            };
             let epoch_keys = derive_epoch_keys(
                 &device_key,
                 &app_id,
@@ -944,6 +1197,7 @@ impl DaemonEngine {
         };
 
         let expected_digest = hex_encode_32(&encoded.batch_digest);
+        let wire_len = encoded.wire_bytes.len();
         let resp = self
             .http
             .post(&endpoint)
@@ -963,15 +1217,30 @@ impl DaemonEngine {
                         if let Ok(json) = serde_json::from_str::<Value>(&body_text) {
                             if json["acked_batch_digest"].as_str() == Some(expected_digest.as_str())
                             {
+                                let _ = max_seq;
                                 if let Some(rt) = self.boots.get_mut(boot_key) {
                                     rt.backoff_until = None;
                                     rt.backoff_ms = 200;
+                                    if ep_idx == 0 {
+                                        // Primary succeeded (or failback probe succeeded): restore primary!
+                                        rt.endpoint_idx = 0;
+                                        rt.failover_since = None;
+                                        rt.fallback_success_streak = 0;
+                                    } else {
+                                        rt.fallback_success_streak =
+                                            rt.fallback_success_streak.saturating_add(1);
+                                    }
                                     if !seg_ids.is_empty() {
-                                        rt.manifest
-                                            .pending_zts
-                                            .retain(|r| !seg_ids.contains(&r.zts_seg_id));
-                                        rt.manifest.contiguous_acked_seq =
-                                            rt.manifest.contiguous_acked_seq.max(max_seq);
+                                        let mut acked_ranges = Vec::new();
+                                        rt.manifest.pending_zts.retain(|r| {
+                                            if seg_ids.contains(&r.zts_seg_id) {
+                                                acked_ranges.extend(r.effective_seq_ranges());
+                                                false
+                                            } else {
+                                                true
+                                            }
+                                        });
+                                        rt.manifest.record_acked_ranges(&acked_ranges);
                                     } else {
                                         rt.manifest.needs_terminal_status_sync = false;
                                     }
@@ -990,31 +1259,68 @@ impl DaemonEngine {
                             }
                         }
                     }
-                    self.record_retry_backoff(boot_key, endpoints.len(), false);
+                    self.record_retry_backoff(boot_key, endpoints.len(), false, probing_primary);
                     Ok(false)
                 } else if code == 413 {
+                    // Issue #10: If this was a multi-segment envelope, shrink the envelope budget FIRST
+                    // instead of immediately splitting or quarantining a valid single-chunk segment!
+                    if seg_ids.len() > 1 {
+                        if let Some(rt) = self.boots.get_mut(boot_key) {
+                            rt.max_envelope_segments = (seg_ids.len() / 2).max(1);
+                            rt.max_envelope_bytes = (wire_len / 2).max(1);
+                        }
+                        self.metrics.lock().batches_retried += 1;
+                        return Ok(true);
+                    }
                     if let Some(&sid) = seg_ids.first() {
                         self.handle_413_zero_reencrypt_split(boot_key, sid)?;
                         return Ok(true);
                     }
-                    self.record_retry_backoff(boot_key, endpoints.len(), false);
+                    self.record_retry_backoff(boot_key, endpoints.len(), false, probing_primary);
                     Ok(false)
                 } else {
-                    self.record_retry_backoff(boot_key, endpoints.len(), endpoints.len() > 1);
+                    self.record_retry_backoff(
+                        boot_key,
+                        endpoints.len(),
+                        endpoints.len() > 1,
+                        probing_primary,
+                    );
                     Ok(false)
                 }
             }
             Err(_) => {
-                self.record_retry_backoff(boot_key, endpoints.len(), endpoints.len() > 1);
+                self.record_retry_backoff(
+                    boot_key,
+                    endpoints.len(),
+                    endpoints.len() > 1,
+                    probing_primary,
+                );
                 Ok(false)
             }
         }
     }
 
-    fn record_retry_backoff(&mut self, boot_key: &str, endpoint_count: usize, rotate_ep: bool) {
+    fn record_retry_backoff(
+        &mut self,
+        boot_key: &str,
+        endpoint_count: usize,
+        rotate_ep: bool,
+        probing_primary: bool,
+    ) {
         if let Some(rt) = self.boots.get_mut(boot_key) {
-            if rotate_ep && endpoint_count > 1 {
+            if probing_primary {
+                // Failback probe failed; stay on current fallback and reset failback timer/counter.
+                rt.failover_since = Some(Instant::now());
+                rt.fallback_success_streak = 0;
+            } else if rotate_ep && endpoint_count > 1 {
                 rt.endpoint_idx = (rt.endpoint_idx + 1) % endpoint_count;
+                if rt.endpoint_idx != 0 {
+                    rt.failover_since = Some(Instant::now());
+                    rt.fallback_success_streak = 0;
+                } else {
+                    rt.failover_since = None;
+                    rt.fallback_success_streak = 0;
+                }
             }
             rt.backoff_until = Some(Instant::now() + Duration::from_millis(rt.backoff_ms));
             rt.backoff_ms = (rt.backoff_ms * 2).min(30_000);
@@ -1075,6 +1381,18 @@ impl DaemonEngine {
         write_file_fsync(&self.sealed_zts_dir.join(&right_name), &right_bytes)?;
         sync_dir(&self.sealed_zts_dir)?;
 
+        let orig_ranges = orig.effective_seq_ranges();
+        let left_ranges = clip_ranges(
+            &orig_ranges,
+            left_parsed.header.min_seq,
+            left_parsed.header.max_seq,
+        );
+        let right_ranges = clip_ranges(
+            &orig_ranges,
+            right_parsed.header.min_seq,
+            right_parsed.header.max_seq,
+        );
+
         let left_rec = PendingZtsRecord {
             zts_seg_id: left_id,
             zts_filename: left_name,
@@ -1082,6 +1400,7 @@ impl DaemonEngine {
             priority: orig.priority,
             min_seq: left_parsed.header.min_seq,
             max_seq: left_parsed.header.max_seq,
+            seq_ranges: left_ranges,
             event_count: left_parsed.header.event_count,
             file_size: left_bytes.len() as u32,
             table_dict: orig.table_dict.clone(),
@@ -1094,6 +1413,7 @@ impl DaemonEngine {
             priority: orig.priority,
             min_seq: right_parsed.header.min_seq,
             max_seq: right_parsed.header.max_seq,
+            seq_ranges: right_ranges,
             event_count: right_parsed.header.event_count,
             file_size: right_bytes.len() as u32,
             table_dict: orig.table_dict,
@@ -1154,4 +1474,55 @@ pub fn generate_instance_id() -> String {
     zerotrack_spool::random_uuid_v4()
         .map(|u| hex_encode_16(&u))
         .unwrap_or_else(|_| format!("pid{}", std::process::id()))
+}
+
+/// Exact micro-chunk count mirroring `zerotrack_proto::seal_segment` partitioning rules.
+fn count_exact_chunks(events: &[EventRecord], target_chunk_raw_bytes: usize) -> usize {
+    const RECORD_FIXED_HEADER_LEN: usize = 27; // seq(8)+table_id(4)+prio(1)+ts(8)+uid_len(2)+payload_len(4)
+    if events.is_empty() {
+        return 0;
+    }
+    let target = target_chunk_raw_bytes.max(1);
+    let mut chunks = 1usize;
+    let mut start = 0usize;
+    let mut cur_bytes = 0usize;
+    for (idx, ev) in events.iter().enumerate() {
+        let rec_len = RECORD_FIXED_HEADER_LEN + ev.user_id.len() + ev.payload.len();
+        if idx > start && cur_bytes.saturating_add(rec_len) > target {
+            chunks += 1;
+            start = idx;
+            cur_bytes = 0;
+        }
+        cur_bytes = cur_bytes.saturating_add(rec_len);
+    }
+    chunks
+}
+
+fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some(&first) = s.first() {
+        if first.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = s.last() {
+        if last.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn clip_ranges(ranges: &[(u64, u64)], min_seq: u64, max_seq: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for &(lo, hi) in ranges {
+        if hi < min_seq || lo > max_seq {
+            continue;
+        }
+        out.push((lo.max(min_seq), hi.min(max_seq)));
+    }
+    out
 }

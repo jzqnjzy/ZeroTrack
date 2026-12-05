@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::env;
 use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
@@ -25,6 +26,36 @@ fn decode_hex_32(hex: &str) -> Result<Vec<u8>, String> {
         out.push(byte);
     }
     Ok(out)
+}
+
+fn parse_app_key_spec(
+    spec: &str,
+    map: &mut HashMap<(String, u16), Vec<u8>>,
+) -> Result<(), String> {
+    for raw in spec.split([',', '\n']) {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(3, ':');
+        let app_id = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("missing app_id in key entry: {line}"))?;
+        let key_id: u16 = parts
+            .next()
+            .ok_or_else(|| format!("missing key_id in key entry: {line}"))?
+            .trim()
+            .parse()
+            .map_err(|e| format!("invalid key_id in '{line}': {e}"))?;
+        let key_hex = parts
+            .next()
+            .ok_or_else(|| format!("missing key hex in key entry: {line}"))?;
+        let key = decode_hex_32(key_hex)?;
+        map.insert((app_id.to_string(), key_id), key);
+    }
+    Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -58,6 +89,26 @@ async fn main() {
     {
         cfg.metrics_bind = Some(bind);
     }
+    if let Some(app_keys_file) =
+        get_arg("--app-keys-file").or_else(|| env::var("ZEROTRACK_APP_KEYS_FILE").ok())
+    {
+        match std::fs::read_to_string(&app_keys_file)
+            .map_err(|e| e.to_string())
+            .and_then(|s| parse_app_key_spec(&s, &mut cfg.app_keys))
+        {
+            Ok(()) => {}
+            Err(e) => {
+                eprintln!("FATAL: failed to load ZEROTRACK_APP_KEYS_FILE '{app_keys_file}': {e}");
+                std::process::exit(2);
+            }
+        }
+    }
+    if let Ok(app_keys_spec) = env::var("ZEROTRACK_APP_KEYS") {
+        if let Err(e) = parse_app_key_spec(&app_keys_spec, &mut cfg.app_keys) {
+            eprintln!("FATAL: invalid ZEROTRACK_APP_KEYS: {e}");
+            std::process::exit(2);
+        }
+    }
     if let Ok(key_hex) = env::var("ZEROTRACK_DEVICE_KEY_HEX") {
         match decode_hex_32(&key_hex) {
             Ok(k) => cfg.default_device_key = k,
@@ -76,6 +127,13 @@ async fn main() {
                 std::process::exit(2);
             }
         }
+    }
+    if cfg.app_keys.is_empty() && cfg.default_device_key.len() != 32 {
+        eprintln!(
+            "FATAL: no encryption key configured. Provide ZEROTRACK_APP_KEYS_FILE / ZEROTRACK_APP_KEYS \
+             (app_id:key_id:64hex) or ZEROTRACK_DEVICE_KEY_FILE / ZEROTRACK_DEVICE_KEY_HEX."
+        );
+        std::process::exit(2);
     }
 
     let instance_id = generate_instance_id();

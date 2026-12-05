@@ -16,6 +16,8 @@ pub struct PendingZtsRecord {
     pub priority: u8,
     pub min_seq: u64,
     pub max_seq: u64,
+    #[serde(default)]
+    pub seq_ranges: Vec<(u64, u64)>,
     pub event_count: u32,
     pub file_size: u32,
     pub table_dict: Vec<(u32, String)>,
@@ -45,6 +47,8 @@ pub struct BootManifest {
     pub snapshot_rev: u64,
     pub max_seq_seen: u64,
     pub contiguous_acked_seq: u64,
+    #[serde(default)]
+    pub acked_seq_ranges: Vec<(u64, u64)>,
     pub last_user_id: String,
     pub dropped_quota: u32,
     pub dropped_oversize: u32,
@@ -88,6 +92,7 @@ impl BootManifest {
             snapshot_rev: 0,
             max_seq_seen: 0,
             contiguous_acked_seq: 0,
+            acked_seq_ranges: Vec::new(),
             last_user_id: String::new(),
             dropped_quota: 0,
             dropped_oversize: 0,
@@ -136,4 +141,99 @@ impl BootManifest {
         }
         (counts, total_bytes)
     }
+
+    /// Record exact ACKed sequence ranges and advance `contiguous_acked_seq` strictly across
+    /// gap-free prefixes starting at `contiguous_acked_seq + 1`.
+    pub fn record_acked_ranges(&mut self, ranges: &[(u64, u64)]) {
+        if ranges.is_empty() {
+            return;
+        }
+        for &(lo, hi) in ranges {
+            if lo == 0 || hi < lo {
+                continue;
+            }
+            if hi <= self.contiguous_acked_seq {
+                continue;
+            }
+            let clamped_lo = lo.max(self.contiguous_acked_seq.saturating_add(1));
+            self.acked_seq_ranges.push((clamped_lo, hi));
+        }
+        coalesce_ranges(&mut self.acked_seq_ranges);
+        let mut consumed = 0usize;
+        for &(lo, hi) in &self.acked_seq_ranges {
+            if lo <= self.contiguous_acked_seq.saturating_add(1) {
+                self.contiguous_acked_seq = self.contiguous_acked_seq.max(hi);
+                consumed += 1;
+            } else {
+                break;
+            }
+        }
+        if consumed > 0 {
+            self.acked_seq_ranges.drain(0..consumed);
+        }
+    }
+
+    /// Record exact evicted sequence ranges without swallowing interleaved higher-priority seqs.
+    pub fn record_evicted_ranges(&mut self, ranges: &[(u64, u64)]) {
+        for &(lo, hi) in ranges {
+            if lo > 0 && hi >= lo {
+                self.evicted_seq_ranges.push((lo, hi));
+            }
+        }
+        coalesce_ranges(&mut self.evicted_seq_ranges);
+    }
+}
+
+impl PendingZtsRecord {
+    pub fn effective_seq_ranges(&self) -> Vec<(u64, u64)> {
+        if !self.seq_ranges.is_empty() {
+            self.seq_ranges.clone()
+        } else if self.min_seq > 0 && self.max_seq >= self.min_seq {
+            vec![(self.min_seq, self.max_seq)]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Convert an arbitrary sequence list into minimal sorted, coalesced `(lo, hi)` inclusive ranges.
+pub fn build_seq_ranges(seqs: impl IntoIterator<Item = u64>) -> Vec<(u64, u64)> {
+    let mut vals: Vec<u64> = seqs.into_iter().filter(|&s| s > 0).collect();
+    if vals.is_empty() {
+        return Vec::new();
+    }
+    vals.sort_unstable();
+    vals.dedup();
+    let mut out = Vec::new();
+    let mut start = vals[0];
+    let mut prev = vals[0];
+    for s in vals.into_iter().skip(1) {
+        if s == prev.saturating_add(1) {
+            prev = s;
+        } else {
+            out.push((start, prev));
+            start = s;
+            prev = s;
+        }
+    }
+    out.push((start, prev));
+    out
+}
+
+pub fn coalesce_ranges(ranges: &mut Vec<(u64, u64)>) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable_by_key(|&(lo, hi)| (lo, hi));
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            if lo <= last.1.saturating_add(1) {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+        }
+        merged.push((lo, hi));
+    }
+    *ranges = merged;
 }

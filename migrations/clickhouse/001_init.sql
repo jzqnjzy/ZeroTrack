@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS zt_ingest_batches (
     boot_id             UUID,
     batch_digest        FixedString(64),
     received_at         DateTime64(3, 'UTC'),
-    received_date       Date,
+    received_date       Date DEFAULT toDate(received_at),
     snapshot_rev        UInt64,
     snapshot_at         DateTime64(3, 'UTC'),
     client_max_seq      UInt64,
@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS zt_ingest_batches (
     ev_event_time       Array(DateTime64(3, 'UTC')),
     ev_client_ts        Array(DateTime64(3, 'UTC')),
     ev_payload          Array(String),
-    client_ip           IPv6
+    client_ip           IPv6 DEFAULT toIPv6('::')
 )
 ENGINE = MergeTree()
 PARTITION BY toYYYYMM(received_date)

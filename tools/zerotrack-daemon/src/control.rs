@@ -26,6 +26,7 @@ pub struct DaemonMetricsSnapshot {
     pub events_acked: u64,
     pub events_evicted_quota: u64,
     pub quarantined_segments: u64,
+    pub boot_errors: u64,
     pub spool_backlog_bytes: u64,
 }
 
@@ -53,6 +54,9 @@ impl DaemonMetricsSnapshot {
              # HELP zerotrack_daemon_quarantined_segments_total Corrupted sealed segments quarantined\n\
              # TYPE zerotrack_daemon_quarantined_segments_total counter\n\
              zerotrack_daemon_quarantined_segments_total {}\n\
+             # HELP zerotrack_daemon_boot_errors_total Isolated single-boot processing errors\n\
+             # TYPE zerotrack_daemon_boot_errors_total counter\n\
+             zerotrack_daemon_boot_errors_total {}\n\
              # HELP zerotrack_daemon_spool_backlog_bytes Pending ciphertext backlog bytes\n\
              # TYPE zerotrack_daemon_spool_backlog_bytes gauge\n\
              zerotrack_daemon_spool_backlog_bytes {}\n",
@@ -63,6 +67,7 @@ impl DaemonMetricsSnapshot {
             self.batches_retried,
             self.events_evicted_quota,
             self.quarantined_segments,
+            self.boot_errors,
             self.spool_backlog_bytes
         )
     }
@@ -187,6 +192,9 @@ fn handle_control_client(
     metrics: &Arc<Mutex<DaemonMetricsSnapshot>>,
     shutdown_flag: &Arc<AtomicBool>,
 ) {
+    // On BSD/macOS, accepted sockets inherit O_NONBLOCK from the non-blocking UnixListener;
+    // reset to blocking before relying on `set_read_timeout` so immediate `read()` never spuriously fails with WouldBlock.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
     let mut buf = [0u8; 256];

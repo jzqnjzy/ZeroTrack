@@ -49,6 +49,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let duration_secs: u64 = get_arg("--duration-secs", "0").parse().unwrap_or(0);
     let target_eps: u64 = get_arg("--target-eps", "0").parse().unwrap_or(0);
     let payload_extra_bytes: usize = get_arg("--payload-bytes", "0").parse().unwrap_or(0);
+    let key_id: u16 = get_arg("--key-id", "1").parse().unwrap_or(1);
+    let segment_max_bytes: usize = get_arg("--segment-max-bytes", "262144")
+        .parse()
+        .unwrap_or(256 * 1024);
+    let seal_interval_ms: u64 = get_arg("--seal-interval-ms", "100")
+        .parse()
+        .unwrap_or(100);
+    let drop_summary_interval_ms: u64 = get_arg("--drop-summary-ms", "5000")
+        .parse()
+        .unwrap_or(5000);
     let auto_spawn = has_flag("--auto-spawn");
     let durable = has_flag("--durable");
 
@@ -62,22 +72,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         service,
         app_id,
         process_tag,
+        key_id,
         default_endpoints,
         durability: if durable {
             DurabilityMode::Durable
         } else {
             DurabilityMode::Standard
         },
-        segment_max_bytes: 256 * 1024,
-        seal_interval_ms: 100,
+        segment_max_bytes,
+        seal_interval_ms,
         realtime: RealtimeConfig {
-            enabled: rt_threads > 0,
+            enabled: rt_threads > 0 || mode == "rt_drop_and_guard",
             lane_count: 4,
             ring_slots_per_lane: 2048,
             max_payload_bytes: 2048,
             drain_batch_size: 256,
             drain_interval_ms: 5,
-            drop_summary_interval_ms: 5000,
+            drop_summary_interval_ms,
             ..Default::default()
         },
         auto_spawn_daemon: auto_spawn,
@@ -113,12 +124,127 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 r#"{{"step":{i}}}"#
             )?;
         }
-        let _ = std::panic::catch_unwind(|| {
-            panic!("linux_live_rtc_panic_verification_payload");
-        });
+        // Regression #2a/#2b/#9a/#9b: trigger BOTH >2400B Chinese UTF-8 panic & >2200B ASCII panic!
+        for pad in 0..2usize {
+            let prefix = "x".repeat(pad);
+            let big_zh = format!("{prefix}{}", "音视频卡顿诊断信息".repeat(120));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                panic!("{big_zh}");
+            }));
+        }
+        let big_ascii = "A".repeat(2200);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            panic!("{big_ascii}");
+        }));
+
+        // Immediately verify `.panic.emergency` is valid UTF-8 & valid closed JSON before exit!
+        let panic_path = spool.boot_dir().join(".panic.emergency");
+        let panic_raw = std::fs::read(&panic_path)?;
+        let panic_txt = std::str::from_utf8(&panic_raw)
+            .map_err(|e| format!("Issue #2a regression: invalid UTF-8 in .panic.emergency: {e}"))?;
+        let mut valid_lines = 0usize;
+        for line in panic_txt.lines().filter(|l| !l.trim().is_empty()) {
+            let v: serde_json::Value = serde_json::from_str(line)
+                .map_err(|e| format!("Issue #2b regression: invalid JSON in .panic.emergency: {e}"))?;
+            if v.get("ts").and_then(|t| t.as_i64()).is_none() {
+                return Err("Issue #9b regression: missing numeric ts in .panic.emergency".into());
+            }
+            valid_lines += 1;
+        }
+        if valid_lines < 3 {
+            return Err(format!("expected >=3 valid panic lines, got {valid_lines}").into());
+        }
+
         let rep = spool.flush_and_close(Duration::from_secs(3));
         println!(
-            "PANIC_DONE boot_id={boot_hex} last_seq={} sealed={}",
+            "PANIC_DONE boot_id={boot_hex} last_seq={} sealed={} panic_lines={valid_lines}",
+            rep.last_event_seq, rep.sealed_segments
+        );
+        return Ok(());
+    }
+
+    if mode == "chunk_boundary_34k" {
+        // Regression #8: write 24 x 34,000B events (each fills >50% of a 64 KiB chunk -> 1 event per chunk)
+        // to exercise exact chunk reservation across nonce block boundaries.
+        let mut rng: u64 = 0xCAFE_BABE_1234_5678 ^ (now_utc_ms() as u64);
+        let mut payload = String::with_capacity(34_000);
+        payload.push_str(r#"{"kind":"chunk_34k","d":""#);
+        while payload.len() < 33_996 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            payload.push((b'a' + (rng % 26) as u8) as char);
+        }
+        payload.push_str(r#""}"#);
+        for _ in 0..24 {
+            spool.track("srv_chunk34k", &user_id, payload.as_bytes(), Priority::Normal)?;
+        }
+        let rep = spool.flush_and_close(Duration::from_secs(5));
+        println!(
+            "CHUNK34K_DONE boot_id={boot_hex} last_seq={} sealed={}",
+            rep.last_event_seq, rep.sealed_segments
+        );
+        return Ok(());
+    }
+
+    if mode == "rt_drop_and_guard" {
+        // Regression #5: public API MUST reject reserved `_zt_*` table names!
+        if spool.register_table("_zt_smoke_forbidden").is_ok() {
+            return Err("Issue #5 regression: register_table accepted _zt_*".into());
+        }
+        if spool
+            .track("_zt_smoke_forbidden", &user_id, b"{}", Priority::Normal)
+            .is_ok()
+        {
+            return Err("Issue #5 regression: track accepted _zt_*".into());
+        }
+        // Regression #3: trigger 5 DroppedInvalidArg on RT channel and ensure drop summary emits!
+        let tid = spool.register_table("rtc_qos_drop_test")?;
+        let rt = spool
+            .realtime_handle()
+            .ok_or("rt_handle must be enabled in rt_drop_and_guard mode")?;
+        let bad_uid = "x".repeat(200);
+        for _ in 0..5 {
+            let st = rt.track_id(tid, &bad_uid, b"{}", now_utc_ms(), 0);
+            if st != RealtimePushStatus::DroppedInvalidArg {
+                return Err(format!("expected DroppedInvalidArg, got {st:?}").into());
+            }
+        }
+        // Also write 1 normal event with cycle user_id so boot appears in user-health under `user_id`
+        spool.track("srv_guard_ok", &user_id, r#"{"guard":"ok"}"#.as_bytes(), Priority::Normal)?;
+        thread::sleep(Duration::from_millis(drop_summary_interval_ms.min(500) + 120));
+        let stats = spool.realtime_stats();
+        let rep = spool.flush_and_close(Duration::from_secs(3));
+        println!(
+            "RT_GUARD_DONE boot_id={boot_hex} last_seq={} invalid_arg_drops={} sealed={}",
+            rep.last_event_seq, stats.dropped_invalid_arg, rep.sealed_segments
+        );
+        return Ok(());
+    }
+
+    if mode == "multi_seg_413_critical" {
+        // Regression #10: produce 4 separate ~1,100B incompressible Critical segments so a combined
+        // envelope exceeds a tight proxy cap (e.g. 2,500B), forcing 413 shrink-before-split!
+        for seg_idx in 0..4u64 {
+            let mut seed: u64 = 0x517C_C1B7_2722_0A95 ^ (seg_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ (now_utc_ms() as u64);
+            let mut s = String::with_capacity(1050);
+            for _ in 0..1050 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let mut ch = (b'#' + (seed % 88) as u8) as char;
+                if ch == '"' || ch == '\\' {
+                    ch = 'Z';
+                }
+                s.push(ch);
+            }
+            let payload = format!(r#"{{"seg":{seg_idx},"d":"{s}"}}"#);
+            spool.track("srv_crit_413", &user_id, payload.as_bytes(), Priority::Critical)?;
+            spool.flush()?;
+        }
+        let rep = spool.flush_and_close(Duration::from_secs(3));
+        println!(
+            "CRIT413_DONE boot_id={boot_hex} last_seq={} sealed={}",
             rep.last_event_seq, rep.sealed_segments
         );
         return Ok(());

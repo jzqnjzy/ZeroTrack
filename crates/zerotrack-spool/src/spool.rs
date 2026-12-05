@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -135,6 +135,7 @@ struct WriterState {
 
 /// Global lock-free panic FD slot (P0-9: Panic Hook NEVER acquires Spool mutex or calls `tracing`).
 static PANIC_EMERGENCY_FD: AtomicI32 = AtomicI32::new(-1);
+static PANIC_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
@@ -352,6 +353,11 @@ impl ZeroTrackSpool {
                 table_name.len(),
             )));
         }
+        if table_name.starts_with("_zt_") {
+            return Err(SpoolError::InvalidArg(
+                "table name prefix `_zt_` is reserved for ZeroTrack internal telemetry".into(),
+            ));
+        }
         let mut by_name = self.table_ids_by_name.lock();
         if let Some(&id) = by_name.get(table_name) {
             return Ok(id);
@@ -392,6 +398,11 @@ impl ZeroTrackSpool {
         if priority == Priority::BestEffort {
             return Err(SpoolError::InvalidArg(
                 "BestEffort events must use realtime_handle()".into(),
+            ));
+        }
+        if table.starts_with("_zt_") {
+            return Err(SpoolError::InvalidArg(
+                "table name prefix `_zt_` is reserved for ZeroTrack internal telemetry".into(),
             ));
         }
 
@@ -437,7 +448,6 @@ impl ZeroTrackSpool {
                 frame_len,
                 &input,
             )?;
-            st.next_event_seq = seq.saturating_add(1);
             (seq, rotated)
         };
 
@@ -472,6 +482,9 @@ impl ZeroTrackSpool {
     /// to the pre-opened `.panic.emergency` fd (P0-9).
     pub fn install_panic_hook(&self) {
         PANIC_EMERGENCY_FD.store(self.panic_file.as_raw_fd(), Ordering::Release);
+        if PANIC_HOOK_INSTALLED.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let already_in = IN_PANIC_HOOK.with(|c| {
@@ -643,6 +656,9 @@ impl ZeroTrackSpool {
             .get_mut(start..end)
             .ok_or_else(|| SpoolError::InvalidArg("mmap slice out of bounds".into()))?;
         encode_frame_into_slice(dst, input)?;
+        // Advance `next_event_seq` IMMEDIATELY at the publication point into active mmap so
+        // any subsequent `flush_range` or `seal_priority_locked` failure can NEVER reuse `event_seq`!
+        st.next_event_seq = st.next_event_seq.max(input.event_seq.saturating_add(1));
 
         if cfg.durability == DurabilityMode::Durable {
             if let Err(e) = seg.mmap.flush_range(start, frame_len) {
@@ -775,7 +791,6 @@ impl ZeroTrackSpool {
             {
                 break;
             }
-            st.next_event_seq = seq.saturating_add(1);
             committed += 1;
         }
         committed
@@ -816,11 +831,18 @@ impl ZeroTrackSpool {
                 };
 
                 while !stop_flag.load(Ordering::Acquire) {
-                    // 1. Drain Realtime Wait-Free RingBuffer into `p3` mmap
+                    // 1. Adaptive drain of Realtime Wait-Free RingBuffer into `p3` mmap:
+                    //    When a full batch is drained (burst traffic), continue draining up to 16 batches
+                    //    immediately without sleeping `drain_interval_ms`, while bounding per-tick work so
+                    //    `Critical` time-based sealing (<= 10ms) is never starved.
                     if let Some(ref rt) = rt_shared {
-                        rt_buf.clear();
-                        let n = rt.drain_batch(&mut rt_buf, cfg_clone.realtime.drain_batch_size);
-                        if n > 0 {
+                        let batch_cap = cfg_clone.realtime.drain_batch_size.max(1);
+                        for _ in 0..16 {
+                            rt_buf.clear();
+                            let n = rt.drain_batch(&mut rt_buf, batch_cap);
+                            if n == 0 {
+                                break;
+                            }
                             let committed = Self::commit_rt_batch(
                                 &writer,
                                 &cached_service_bytes,
@@ -832,6 +854,10 @@ impl ZeroTrackSpool {
                             rt.record_committed(committed as u64);
                             if committed < n {
                                 rt.record_store_err((n - committed) as u64);
+                                break;
+                            }
+                            if n < batch_cap {
+                                break;
                             }
                         }
 
@@ -846,15 +872,18 @@ impl ZeroTrackSpool {
                             let cur_drops = stats.dropped_ring_full
                                 + stats.dropped_oversize
                                 + stats.dropped_contended
+                                + stats.dropped_invalid_arg
+                                + stats.dropped_closed
                                 + stats.dropped_store_err;
                             if cur_drops > last_drop_total {
                                 let delta = cur_drops - last_drop_total;
-                                last_drop_total = cur_drops;
                                 let summary = format!(
-                                    "{{\"delta_dropped\":{delta},\"ring_full\":{},\"oversize\":{},\"contended\":{},\"store_err\":{}}}",
+                                    "{{\"delta_dropped\":{delta},\"ring_full\":{},\"oversize\":{},\"contended\":{},\"invalid_arg\":{},\"closed\":{},\"store_err\":{}}}",
                                     stats.dropped_ring_full,
                                     stats.dropped_oversize,
                                     stats.dropped_contended,
+                                    stats.dropped_invalid_arg,
+                                    stats.dropped_closed,
                                     stats.dropped_store_err
                                 );
                                 if let Ok(flen) = canonical_frame_len(
@@ -885,7 +914,7 @@ impl ZeroTrackSpool {
                                         )
                                         .is_ok()
                                         {
-                                            st.next_event_seq = seq.saturating_add(1);
+                                            last_drop_total = cur_drops;
                                         }
                                     }
                                 }
@@ -974,7 +1003,7 @@ impl Drop for ZeroTrackSpool {
 }
 
 /// Pre-allocate exact zero-filled backing space so `mmap` writes never trigger `SIGBUS` on ENOSPC.
-fn preallocate_zeroed_file(file: &File, size: u64) -> io::Result<()> {
+fn preallocate_zeroed_file(mut file: &File, size: u64) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         // SAFETY: `file` is a valid open writable file descriptor.
@@ -982,12 +1011,26 @@ fn preallocate_zeroed_file(file: &File, size: u64) -> io::Result<()> {
         if rc == 0 {
             return Ok(());
         }
-        // Fallback if filesystem returns EOPNOTSUPP (e.g. certain tmpfs/overlayfs setups)
-        if rc != libc::EOPNOTSUPP && rc != libc::EINVAL {
-            return Err(io::Error::from_raw_os_error(rc));
+        let err_code = if rc < 0 {
+            io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)
+        } else {
+            rc
+        };
+        // Fallback to explicit zero-block write if filesystem returns EOPNOTSUPP/EINVAL.
+        if err_code != libc::EOPNOTSUPP && err_code != libc::EINVAL {
+            return Err(io::Error::from_raw_os_error(err_code));
         }
     }
-    file.set_len(size)
+    // Materialize real backing blocks instead of creating a sparse file via `set_len` alone,
+    // so full disks fail gracefully here with ENOSPC rather than raising SIGBUS on mmap writes.
+    let zeros = [0u8; 64 * 1024];
+    let mut remaining = size;
+    while remaining > 0 {
+        let chunk = remaining.min(zeros.len() as u64) as usize;
+        file.write_all(&zeros[..chunk])?;
+        remaining -= chunk as u64;
+    }
+    Ok(())
 }
 
 fn dir_size_bytes(dir: &Path) -> u64 {
@@ -1010,18 +1053,18 @@ fn dir_size_bytes(dir: &Path) -> u64 {
 
 /// Lock-free, bounded stack-buffer writer for Panic Hook (P0-9). Zero heap allocation!
 fn write_panic_emergency_fd(fd: i32, info: &dyn std::fmt::Display) {
+    const SUFFIX: &[u8] = b"\"}\n";
     struct StackBuf {
         buf: [u8; 2048],
         len: usize,
     }
     impl std::fmt::Write for StackBuf {
         fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            for b in s.bytes() {
-                if self.len >= self.buf.len() - 2 {
-                    break;
-                }
-                if b == b'"' || b == b'\\' {
-                    if self.len + 2 >= self.buf.len() - 2 {
+            let max_len = self.buf.len() - SUFFIX.len();
+            let mut utf8_tmp = [0u8; 4];
+            for ch in s.chars() {
+                if ch == '"' || ch == '\\' {
+                    if self.len + 2 > max_len {
                         break;
                     }
                     if let Some(slot) = self.buf.get_mut(self.len) {
@@ -1029,19 +1072,26 @@ fn write_panic_emergency_fd(fd: i32, info: &dyn std::fmt::Display) {
                     }
                     self.len += 1;
                     if let Some(slot) = self.buf.get_mut(self.len) {
-                        *slot = b;
+                        *slot = ch as u8;
                     }
                     self.len += 1;
-                } else if b == b'\n' || b == b'\r' {
+                } else if ch == '\n' || ch == '\r' {
+                    if self.len + 1 > max_len {
+                        break;
+                    }
                     if let Some(slot) = self.buf.get_mut(self.len) {
                         *slot = b' ';
                     }
                     self.len += 1;
-                } else if b >= 0x20 {
-                    if let Some(slot) = self.buf.get_mut(self.len) {
-                        *slot = b;
+                } else if (ch as u32) >= 0x20 {
+                    let encoded = ch.encode_utf8(&mut utf8_tmp).as_bytes();
+                    if self.len + encoded.len() > max_len {
+                        break;
                     }
-                    self.len += 1;
+                    if let Some(dst) = self.buf.get_mut(self.len..self.len + encoded.len()) {
+                        dst.copy_from_slice(encoded);
+                        self.len += encoded.len();
+                    }
                 }
             }
             Ok(())
@@ -1078,10 +1128,9 @@ fn write_panic_emergency_fd(fd: i32, info: &dyn std::fmt::Display) {
         sb.len = hdr_len;
     }
     let _ = std::fmt::Write::write_fmt(&mut sb, format_args!("{info}"));
-    let suffix = b"\"}\n";
-    if let Some(dst) = sb.buf.get_mut(sb.len..sb.len + suffix.len()) {
-        dst.copy_from_slice(suffix);
-        sb.len += suffix.len();
+    if let Some(dst) = sb.buf.get_mut(sb.len..sb.len + SUFFIX.len()) {
+        dst.copy_from_slice(SUFFIX);
+        sb.len += SUFFIX.len();
     }
 
     // SAFETY: Direct POSIX write to pre-opened append-only fd; zero locks, zero malloc.

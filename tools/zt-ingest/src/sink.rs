@@ -228,9 +228,14 @@ pub struct ClickHouseHttpSink {
     password: Option<String>,
 }
 
+/// Maximum ClickHouse `DateTime64(3, 'UTC')` Unix epoch timestamp: `2299-12-31 23:59:59.999 UTC`.
+pub const CH_MAX_DATETIME64_MS: i64 = 10_413_791_999_999;
+
 /// Convert Unix epoch milliseconds into ClickHouse `DateTime64(3, 'UTC')` string `"YYYY-MM-DD HH:MM:SS.mmm"`.
+/// Clamped strictly to ClickHouse valid non-negative DateTime64 range `[1970-01-01, 2299-12-31]` so an
+/// extreme/corrupt timestamp never causes ClickHouse to reject an entire micro-batch INSERT.
 pub fn format_ch_datetime64_ms(ms: i64) -> String {
-    let clamped = ms.max(0);
+    let clamped = ms.clamp(0, CH_MAX_DATETIME64_MS);
     let secs = clamped / 1_000;
     let millis = clamped % 1_000;
     let days = secs.div_euclid(86_400);
@@ -377,7 +382,13 @@ impl ClickHouseHttpSink {
                     ev_payload: b
                         .events
                         .iter()
-                        .map(|e| String::from_utf8_lossy(&e.payload))
+                        .map(|e| match std::str::from_utf8(&e.payload) {
+                            Ok(s) => std::borrow::Cow::Borrowed(s),
+                            Err(_) => std::borrow::Cow::Owned(format!(
+                                "zt-bin-hex:{}",
+                                hex_bytes(&e.payload)
+                            )),
+                        })
                         .collect(),
                 };
                 serde_json::to_writer(&mut buf, &row)
@@ -572,18 +583,13 @@ pub fn convert_event(
     install_id: [u8; 16],
     boot_id: [u8; 16],
     table_name: String,
-    drift_ms: i64,
+    _drift_ms: i64,
     server_recv_ts_ms: i64,
     rec: EventRecord,
 ) -> IngestedEvent {
-    let event_time_ms = if drift_ms.abs() > 300_000 {
-        let adjusted = rec.timestamp_ms.saturating_add(drift_ms);
-        let min_ok = server_recv_ts_ms.saturating_sub(30 * 86_400_000);
-        let max_ok = server_recv_ts_ms.saturating_add(300_000);
-        adjusted.clamp(min_ok, max_ok)
-    } else {
-        rec.timestamp_ms
-    };
+    // Keep `event_time_ms` deterministic across retries (never mutate discontinuously based on
+    // arrival-time `drift_ms`; both `client_ts` and `server_recv_ts` are preserved separately).
+    let event_time_ms = rec.timestamp_ms.clamp(0, CH_MAX_DATETIME64_MS);
     IngestedEvent {
         app_id: app_id.to_string(),
         install_id,
