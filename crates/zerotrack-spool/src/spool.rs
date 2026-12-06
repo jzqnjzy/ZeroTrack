@@ -394,6 +394,19 @@ impl ZeroTrackSpool {
         payload: &[u8],
         priority: Priority,
     ) -> Result<u64, SpoolError> {
+        self.track_at(table, user_id, payload, priority, now_utc_ms())
+    }
+
+    /// Core channel track with explicit event capture timestamp (`event_time_ms`, UTC epoch ms).
+    /// If `event_time_ms <= 0`, falls back to `now_utc_ms()`.
+    pub fn track_at(
+        &self,
+        table: &str,
+        user_id: &str,
+        payload: &[u8],
+        priority: Priority,
+        event_time_ms: i64,
+    ) -> Result<u64, SpoolError> {
         self.check_owner_pid()?;
         if priority == Priority::BestEffort {
             return Err(SpoolError::InvalidArg(
@@ -423,7 +436,11 @@ impl ZeroTrackSpool {
             }
         }
 
-        let now = now_utc_ms();
+        let ts_ms = if event_time_ms > 0 {
+            event_time_ms
+        } else {
+            now_utc_ms()
+        };
         let (seq, rotated) = {
             let mut st = self.writer.lock();
             if st.closed {
@@ -434,7 +451,7 @@ impl ZeroTrackSpool {
                 priority,
                 flags: 0,
                 event_seq: seq,
-                event_time_ms: now,
+                event_time_ms: ts_ms,
                 table,
                 user_id,
                 payload,
