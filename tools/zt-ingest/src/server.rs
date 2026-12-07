@@ -72,7 +72,7 @@ pub struct IngestState {
     /// An identical retry with `incoming_rev <= committed_rev` hits O(1) L1 ACK returning the original
     /// `committed_server_ts`; a re-leased retry carrying a strictly higher `snapshot_rev` bypasses L1
     /// and commits through the idempotent sink so `zt_user_upload_status` converges!
-    l1_done: Mutex<HashMap<DedupKey, (u64, i64)>>,
+    l1_done: Arc<Mutex<HashMap<DedupKey, (u64, i64)>>>,
     in_flight: Mutex<HashMap<DedupKey, SingleflightEntry>>,
     signed_configs: RwLock<HashMap<String, SignedConfigEnvelope>>,
     batch_tx: mpsc::Sender<PendingCommit>,
@@ -106,13 +106,16 @@ impl IngestState {
         let max_raw = cfg.max_batch_raw_bytes.max(64 * 1024);
         let max_reqs = cfg.max_batch_requests.max(1);
 
+        let l1_done = Arc::new(Mutex::new(HashMap::new()));
         let mem_for_worker = Arc::clone(&memory_sink);
         let ch_for_worker = ch_sink.clone();
+        let l1_for_worker = Arc::clone(&l1_done);
         tokio::spawn(async move {
             micro_batch_worker(
                 rx,
                 mem_for_worker,
                 ch_for_worker,
+                l1_for_worker,
                 Duration::from_millis(flush_ms),
                 max_rows,
                 max_raw,
@@ -125,7 +128,7 @@ impl IngestState {
             cfg,
             memory_sink,
             ch_sink,
-            l1_done: Mutex::new(HashMap::new()),
+            l1_done,
             in_flight: Mutex::new(HashMap::new()),
             signed_configs: RwLock::new(HashMap::new()),
             batch_tx: tx,
@@ -145,6 +148,7 @@ async fn micro_batch_worker(
     mut rx: mpsc::Receiver<PendingCommit>,
     memory_sink: Arc<MemorySink>,
     ch_sink: Option<Arc<ClickHouseHttpSink>>,
+    l1_done: Arc<Mutex<HashMap<DedupKey, (u64, i64)>>>,
     flush_window: Duration,
     max_rows: usize,
     max_raw_bytes: usize,
@@ -186,6 +190,24 @@ async fn micro_batch_worker(
         } else {
             memory_sink.commit_batches(&batches).map_err(|e| e.to_string())
         };
+
+        // ONLY mark L1 DONE after confirmed sink commit (even if leader handler cancelled while
+        // awaiting reply_rx, preventing duplicate commits when the client retries the same batch).
+        if res.is_ok() {
+            let mut l1 = l1_done.lock();
+            if l1.len().saturating_add(batches.len()) >= MAX_L1_CACHE_ENTRIES {
+                l1.clear();
+            }
+            for b in &batches {
+                let key: DedupKey = (b.app_id.clone(), b.install_id, b.batch_digest);
+                let rev = b.snapshot.snapshot_rev;
+                let ts = b.received_at_ms;
+                let entry = l1.entry(key).or_insert((0, ts));
+                if rev >= entry.0 {
+                    *entry = (rev, ts);
+                }
+            }
+        }
 
         for reply in replies {
             let _ = reply.send(res.clone());
@@ -277,7 +299,7 @@ async fn handle_ingest(State(state): State<Arc<IngestState>>, body: Bytes) -> Re
     // - Only fast-path ACK if the cached committed snapshot_rev >= incoming_rev.
     // - If a re-leased retry carries a strictly higher snapshot_rev (e.g. A/B/A tail convergence),
     //   wait for any active leader with a lower rev to finish, then commit the newer snapshot_rev!
-    loop {
+    let guard = loop {
         if let Some(&(committed_rev, committed_ts)) = state.l1_done.lock().get(&dedup_key) {
             if incoming_rev <= committed_rev {
                 return (
@@ -293,19 +315,25 @@ async fn handle_ingest(State(state): State<Arc<IngestState>>, body: Bytes) -> Re
             }
         }
 
-        let existing = {
+        enum SlotAction {
+            Leader(SingleflightGuard),
+            Follower(u64, broadcast::Receiver<Result<i64, String>>),
+        }
+
+        let action = {
             let mut inflight = state.in_flight.lock();
             if let Some((leader_rev, tx)) = inflight.get(&dedup_key) {
-                Some((*leader_rev, tx.subscribe()))
+                SlotAction::Follower(*leader_rev, tx.subscribe())
             } else {
                 let (btx, _) = broadcast::channel(4);
                 inflight.insert(dedup_key.clone(), (incoming_rev, btx));
-                None
+                SlotAction::Leader(SingleflightGuard::new(Arc::clone(&state), dedup_key.clone()))
             }
         };
 
-        if let Some((leader_rev, mut rx)) = existing {
-            match rx.recv().await {
+        match action {
+            SlotAction::Leader(guard) => break guard,
+            SlotAction::Follower(leader_rev, mut rx) => match rx.recv().await {
                 Ok(Ok(committed_ts)) => {
                     if leader_rev >= incoming_rev {
                         return (
@@ -329,10 +357,9 @@ async fn handle_ingest(State(state): State<Arc<IngestState>>, body: Bytes) -> Re
                         "commit failed",
                     );
                 }
-            }
+            },
         }
-        break;
-    }
+    };
 
     // Build batch-scoped table_id -> table_name map purely from the verified envelope's table_dict
     // (stateless across replicas so cold/warm replicas never drift on missing table_dict!).
@@ -344,7 +371,7 @@ async fn handle_ingest(State(state): State<Arc<IngestState>>, body: Bytes) -> Re
 
     // Decrypt & decompress every segment (enforcing MAX_BATCH_RAW_LEN anti-bomb cap)
     let Some(dev_key) = state.cfg.app_keys.get(&(decoded.app_id.clone(), decoded.key_id)) else {
-        finish_singleflight(&state, &dedup_key, Err("KEY_UNKNOWN".into()));
+        guard.finish(Err("KEY_UNKNOWN".into()));
         return json_err(StatusCode::UNAUTHORIZED, "KEY_UNKNOWN", "unknown key_id");
     };
 
@@ -363,7 +390,7 @@ async fn handle_ingest(State(state): State<Arc<IngestState>>, body: Bytes) -> Re
         ) {
             Ok(k) => k,
             Err(e) => {
-                finish_singleflight(&state, &dedup_key, Err(e.to_string()));
+                guard.finish(Err(e.to_string()));
                 return json_err(StatusCode::BAD_REQUEST, "DECRYPT_FAILED", e.to_string());
             }
         };
@@ -376,7 +403,7 @@ async fn handle_ingest(State(state): State<Arc<IngestState>>, body: Bytes) -> Re
         ) {
             Ok(v) => v,
             Err(e) => {
-                finish_singleflight(&state, &dedup_key, Err(e.to_string()));
+                guard.finish(Err(e.to_string()));
                 let code = match e {
                     ProtoError::AeadAuthFailed => "DECRYPT_FAILED",
                     _ => "SCHEMA_INVALID",
@@ -388,7 +415,7 @@ async fn handle_ingest(State(state): State<Arc<IngestState>>, body: Bytes) -> Re
         for rec in evs {
             total_raw_bytes = total_raw_bytes.saturating_add(rec.payload.len() + 64);
             if total_raw_bytes > MAX_BATCH_RAW_LEN {
-                finish_singleflight(&state, &dedup_key, Err("decompression bomb".into()));
+                guard.finish(Err("decompression bomb".into()));
                 return json_err(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "PAYLOAD_TOO_LARGE",
@@ -429,7 +456,7 @@ async fn handle_ingest(State(state): State<Arc<IngestState>>, body: Bytes) -> Re
     };
 
     if state.batch_tx.try_send(pending).is_err() {
-        finish_singleflight(&state, &dedup_key, Err("queue full".into()));
+        guard.finish(Err("queue full".into()));
         let mut resp = json_err(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED", "ingest queue full");
         if let Ok(val) = "5".parse() {
             resp.headers_mut().insert("Retry-After", val);
@@ -439,18 +466,7 @@ async fn handle_ingest(State(state): State<Arc<IngestState>>, body: Bytes) -> Re
 
     match reply_rx.await {
         Ok(Ok(())) => {
-            // ONLY mark L1 DONE after confirmed sink commit (tracking highest committed snapshot_rev & server_ts)!
-            {
-                let mut l1 = state.l1_done.lock();
-                if l1.len() >= MAX_L1_CACHE_ENTRIES {
-                    l1.clear();
-                }
-                let entry = l1.entry(dedup_key.clone()).or_insert((0, server_ts));
-                if incoming_rev >= entry.0 {
-                    *entry = (incoming_rev, server_ts);
-                }
-            }
-            finish_singleflight(&state, &dedup_key, Ok(server_ts));
+            guard.finish(Ok(server_ts));
             (
                 StatusCode::OK,
                 Json(AckBody {
@@ -463,12 +479,37 @@ async fn handle_ingest(State(state): State<Arc<IngestState>>, body: Bytes) -> Re
                 .into_response()
         }
         Ok(Err(e)) => {
-            finish_singleflight(&state, &dedup_key, Err(e.clone()));
+            guard.finish(Err(e.clone()));
             json_err(StatusCode::INTERNAL_SERVER_ERROR, "SINK_COMMIT_FAILED", e)
         }
         Err(_) => {
-            finish_singleflight(&state, &dedup_key, Err("worker dropped".into()));
+            guard.finish(Err("worker dropped".into()));
             json_err(StatusCode::INTERNAL_SERVER_ERROR, "SINK_UNAVAILABLE", "worker unavailable")
+        }
+    }
+}
+
+struct SingleflightGuard {
+    state: Arc<IngestState>,
+    key: DedupKey,
+    finished: bool,
+}
+
+impl SingleflightGuard {
+    fn new(state: Arc<IngestState>, key: DedupKey) -> Self {
+        Self { state, key, finished: false }
+    }
+
+    fn finish(mut self, res: Result<i64, String>) {
+        self.finished = true;
+        finish_singleflight(&self.state, &self.key, res);
+    }
+}
+
+impl Drop for SingleflightGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            finish_singleflight(&self.state, &self.key, Err("leader cancelled".into()));
         }
     }
 }

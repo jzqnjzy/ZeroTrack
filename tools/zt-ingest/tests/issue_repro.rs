@@ -374,3 +374,138 @@ async fn repro_issue_14e_clickhouse_sink_corrupts_non_utf8_payload_with_replacem
         raw_non_utf8, sent_payload
     );
 }
+
+/// Regression test for singleflight leader cancellation (e.g. client disconnect / HTTP 499):
+/// dropping an in-flight leader Future must clean up `state.in_flight` and unblock waiters
+/// so subsequent retries succeed instead of hanging forever until 499/504.
+#[tokio::test]
+async fn repro_singleflight_leader_cancellation_does_not_deadlock_retries() {
+    let app_id = "repro-cancel-app";
+    let key = vec![0x5Au8; 32];
+    let mut app_keys = HashMap::new();
+    app_keys.insert((app_id.to_string(), 1u16), key.clone());
+
+    let state = IngestState::new(IngestServerConfig {
+        app_keys,
+        batch_flush_ms: 250,
+        ..Default::default()
+    });
+    let router = build_router(Arc::clone(&state));
+
+    let env = build_test_envelope(
+        app_id,
+        &key,
+        [7; 16],
+        [8; 16],
+        "rtc_qos",
+        true,
+        1_750_000_000_000,
+        1,
+        b"{}",
+    );
+
+    let router_leader = router.clone();
+    let env_leader = env.clone();
+    let leader_handle = tokio::spawn(async move {
+        router_leader
+            .oneshot(Request::post("/v1/ingest").body(Body::from(env_leader)).unwrap())
+            .await
+            .unwrap()
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    let router_follower = router.clone();
+    let env_follower = env.clone();
+    let follower_handle = tokio::spawn(async move {
+        router_follower
+            .oneshot(Request::post("/v1/ingest").body(Body::from(env_follower)).unwrap())
+            .await
+            .unwrap()
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    leader_handle.abort();
+    assert!(
+        leader_handle.await.unwrap_err().is_cancelled(),
+        "leader task must be cancelled"
+    );
+
+    let follower_resp = tokio::time::timeout(std::time::Duration::from_secs(2), follower_handle)
+        .await
+        .expect("follower must not deadlock when leader is cancelled")
+        .expect("follower task join");
+    assert_eq!(follower_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let retry_resp = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        router.oneshot(Request::post("/v1/ingest").body(Body::from(env)).unwrap()),
+    )
+    .await
+    .expect("retry after leader cancellation must not deadlock")
+    .expect("retry response");
+    assert_eq!(retry_resp.status(), StatusCode::OK);
+}
+
+/// Cancelled leader after enqueue still triggers `l1_done` population when the micro-batch worker
+/// commits, so a subsequent retry hits O(1) L1 ACK without committing a duplicate batch.
+#[tokio::test]
+async fn repro_cancelled_leader_populates_l1_done_preventing_duplicate_commit() {
+    let app_id = "repro-l1-cancel-app";
+    let key = vec![0x5Au8; 32];
+    let mut app_keys = HashMap::new();
+    app_keys.insert((app_id.to_string(), 1u16), key.clone());
+
+    let state = IngestState::new(IngestServerConfig {
+        app_keys,
+        batch_flush_ms: 120,
+        ..Default::default()
+    });
+    let router = build_router(Arc::clone(&state));
+
+    let env = build_test_envelope(
+        app_id,
+        &key,
+        [9; 16],
+        [10; 16],
+        "rtc_qos",
+        true,
+        1_750_000_000_000,
+        1,
+        b"{\"ok\":1}",
+    );
+
+    let router_leader = router.clone();
+    let env_leader = env.clone();
+    let leader_handle = tokio::spawn(async move {
+        router_leader
+            .oneshot(Request::post("/v1/ingest").body(Body::from(env_leader)).unwrap())
+            .await
+            .unwrap()
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    leader_handle.abort();
+    assert!(
+        leader_handle.await.unwrap_err().is_cancelled(),
+        "leader task must be cancelled"
+    );
+
+    // Wait for background micro-batch worker to flush and populate l1_done
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(state.memory_sink().all_events().len(), 1);
+
+    let retry_resp = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        router.oneshot(Request::post("/v1/ingest").body(Body::from(env)).unwrap()),
+    )
+    .await
+    .expect("retry must complete")
+    .expect("retry response");
+    assert_eq!(retry_resp.status(), StatusCode::OK);
+    assert_eq!(
+        state.memory_sink().all_events().len(),
+        1,
+        "retry after cancelled leader commit must hit l1_done without duplicate sink write"
+    );
+}

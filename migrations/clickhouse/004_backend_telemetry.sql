@@ -210,6 +210,9 @@ SETTINGS ttl_only_drop_parts = 1;
 -- =============================================================================
 -- 6. Unified Client + Server Timeline View (`v_unified_events`)
 --    Correlates mobile/desktop `zt_events` with backend `srv_events` in one SQL.
+--    Uses `FINAL` to preserve `received_date` partition pruning over 100M+ rows
+--    (same-day retries dedup via ReplacingMergeTree; cross-UTC-midnight exact
+--    latest view remains available on `zerotrack.v_events_latest`).
 -- =============================================================================
 CREATE OR REPLACE VIEW zerotrack.v_unified_events AS
 SELECT
@@ -226,7 +229,7 @@ SELECT
     user_id                                   AS user_id,
     ''                                        AS trace_id,
     payload                                   AS payload
-FROM zerotrack.zt_events
+FROM zerotrack.zt_events FINAL
 UNION ALL
 SELECT
     event_date                                AS event_date,
