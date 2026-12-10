@@ -7,6 +7,7 @@ members = [
     "crates/zerotrack-spool",
     "bindings/zerotrack-c",
     "bindings/zerotrack-uniffi",
+    "sdks/native",
     "tools/zt-cli",
     "tools/zt-ingest",
     "tools/zerotrack-launcher",

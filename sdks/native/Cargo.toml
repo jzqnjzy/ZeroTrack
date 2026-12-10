@@ -1,0 +1,24 @@
+[package]
+name = "zerotrack-sdk-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "ZeroTrack Native Desktop/C SDK (cdylib): self-contained core + background HTTPS uploader + public C ABI"
+
+[lib]
+name = "zerotrack_sdk"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+zerotrack-proto.workspace = true
+zerotrack-store-mmap.workspace = true
+zerotrack-core.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true
